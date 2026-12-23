@@ -145,6 +145,7 @@
       <button id="cTorch" class="toggle">Torch</button>
       <button id="cFlip">Flip camera</button>
       <button id="cDim">Dim screen</button>
+      <button id="cEffZoom" class="toggle wide">Scale down with zoom</button>
       <div class="vol wide">
         <label for="cVolume">Speaker vol</label>
         <input id="cVolume" type="range" min="0" max="1" step="0.05" value="1">
@@ -180,6 +181,7 @@
       <button id="rSpeaker" class="toggle" disabled>Speaker</button>
       <button id="rTorch" class="toggle" disabled>Torch</button>
       <button id="rFlip" disabled>Flip camera</button>
+      <button id="rEffZoom" class="toggle" disabled>Scale down with zoom</button>
       <div class="vol wide">
         <label for="rVolume">Speaker vol</label>
         <input id="rVolume" type="range" min="0" max="1" step="0.05" value="1" disabled>
@@ -202,6 +204,7 @@
       <button id="wMic" class="toggle">My mic (talk)</button>
       <button id="wSpeaker" class="toggle">My speaker</button>
       <button id="wFlip">Flip my camera</button>
+      <button id="wEffZoom" class="toggle">Scale down with zoom</button>
       <button id="wFullscreen">Fullscreen</button>
       <button id="wReconnect">Reconnect</button>
       <div class="vol wide">
@@ -274,6 +277,34 @@ function replaceSenderTrack(call, track) {
   const sender = call.peerConnection.getSenders()
     .find(s => s.track && s.track.kind === track.kind);
   if (sender) sender.replaceTrack(track).catch(() => {});
+}
+
+/* Zooming crops before encode; if the crop has no more real detail than
+   baseHeight/zoom, sending full-height frames is upsampled waste. With
+   efficient zoom on, the sender scales its encoded resolution down by
+   the zoom factor (floor 180p) and caps bitrate to match. Turn it off
+   if the phone's HAL crops from a high-res sensor readout and the
+   zoomed picture is visibly sharper at full height. */
+function encodingScale(zoom, baseHeight, efficient) {
+  if (!efficient || !zoom || zoom <= 1) return 1;
+  return Math.min(zoom, Math.max(1, baseHeight / 180));
+}
+function applyEncoding(call, zoom, baseHeight, efficient) {
+  if (!call || !call.peerConnection) return;
+  const sender = call.peerConnection.getSenders()
+    .find(s => s.track && s.track.kind === "video");
+  if (!sender || !sender.getParameters) return;
+  const scale = encodingScale(zoom, baseHeight, efficient);
+  const baseRate = baseHeight >= 1080 ? 2500000
+                 : baseHeight >= 720 ? 1500000 : 800000;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    params.encodings[0].scaleResolutionDownBy = scale;
+    params.encodings[0].maxBitrate =
+      Math.max(120000, Math.round(baseRate / Math.pow(scale, 1.2)));
+    sender.setParameters(params).catch(() => {});
+  } catch (e) { /* sender not ready yet; reapplied on next state change */ }
 }
 
 /* ---- camera/mic settings, generated from what the device exposes ----
@@ -476,7 +507,8 @@ function initCamera() {
 
   const state = { video: true, mic: true, speaker: true, volume: 1,
                   facing: "environment", torch: false, torchAvailable: false,
-                  settings: [], info: "", devices: [] };
+                  settings: [], info: "", devices: [],
+                  zoom: 1, baseRes: 720, efficientZoom: true };
   let stream = null, peer = null, started = false, dimTimer = null;
   const conns = new Map();   // peerId -> data connection
   const calls = new Map();   // peerId -> media call
@@ -493,6 +525,7 @@ function initCamera() {
     paintToggle($("cMic"), state.mic, "Mic");
     paintToggle($("cSpeaker"), state.speaker, "Speaker");
     paintToggle($("cTorch"), state.torch, "Torch");
+    paintToggle($("cEffZoom"), state.efficientZoom, "Scale down with zoom");
     $("cTorch").disabled = !state.torchAvailable;
     if (document.activeElement !== $("cVolume")) $("cVolume").value = state.volume;
     $("cInfo").textContent = state.info;
@@ -505,12 +538,19 @@ function initCamera() {
                                         stream.getAudioTracks()[0],
                                         state.devices);
       state.info = describeInfo(stream.getVideoTracks()[0]);
+      const scale = encodingScale(state.zoom, state.baseRes,
+                                  state.efficientZoom);
+      if (scale > 1)
+        state.info += " · sending ~" + Math.round(state.baseRes / scale) +
+                      "p at " + fmtVal(state.zoom) + "× zoom";
     }
     return state;
   }
   function broadcast() {
     snapshotState();
     paint();
+    for (const call of calls.values())
+      applyEncoding(call, state.zoom, state.baseRes, state.efficientZoom);
     for (const c of conns.values())
       if (c.open) c.send({ type: "state", state });
   }
@@ -538,7 +578,12 @@ function initCamera() {
           audio: false });
         switchVideoTrack(s.getVideoTracks()[0]);
       }
-      else if (cmd === "setting") await applySetting(stream, value.key, value.value);
+      else if (cmd === "effzoom") state.efficientZoom = !!value;
+      else if (cmd === "setting") {
+        await applySetting(stream, value.key, value.value);
+        if (value.key === "zoom") state.zoom = +value.value;
+        if (value.key === "_res") state.baseRes = +value.value;
+      }
       else if (cmd === "torch") {
         if (vTrack && state.torchAvailable) {
           await vTrack.applyConstraints({ advanced: [{ torch: !!value }] });
@@ -562,6 +607,7 @@ function initCamera() {
     for (const call of calls.values()) replaceSenderTrack(call, track);
     const s = track.getSettings ? track.getSettings() : {};
     if (s.facingMode) state.facing = s.facingMode;
+    state.zoom = s.zoom || 1;
     state.torch = false;
     state.torchAvailable = !!(track.getCapabilities &&
                               track.getCapabilities().torch);
@@ -650,6 +696,7 @@ function initCamera() {
       };
       call.on("close", drop); call.on("error", drop);
       viewerCount();
+      applyEncoding(call, state.zoom, state.baseRes, state.efficientZoom);
       // First viewer: black the screen out after a minute (tap wakes it).
       if (!dimTimer) dimTimer = setTimeout(() => $("dim").classList.remove("hidden"), 60000);
     });
@@ -662,6 +709,7 @@ function initCamera() {
   $("cSpeaker").onclick = () => apply("speaker", !state.speaker);
   $("cTorch").onclick = () => apply("torch", !state.torch);
   $("cFlip").onclick = () => apply("flip");
+  $("cEffZoom").onclick = () => apply("effzoom", !state.efficientZoom);
   $("cVolume").oninput = e => apply("volume", e.target.value);
   $("cDim").onclick = () => $("dim").classList.remove("hidden");
   $("dim").onclick = () => $("dim").classList.add("hidden");
@@ -693,9 +741,9 @@ function initWatch(targetId) {
   localStorage.setItem("qc-last-watch", targetId);
   const remote = { video: true, mic: true, speaker: true, volume: 1,
                    torch: false, torchAvailable: false,
-                   settings: [], info: "" };
+                   settings: [], info: "", efficientZoom: true };
   const mine = { camera: false, mic: false, speaker: true, volume: 1,
-                 facing: "user" };
+                 facing: "user", zoom: 1, baseRes: 720, efficientZoom: true };
   let peer = null, conn = null, call = null, started = false;
   let outbound = null, blackTrack = null, silentTrack = null;
   let myVideoTrack = null, myMicTrack = null, myDevices = [];
@@ -810,6 +858,7 @@ function initWatch(targetId) {
     paintToggle($("rMic"), remote.mic, "Mic");
     paintToggle($("rSpeaker"), remote.speaker, "Speaker");
     paintToggle($("rTorch"), remote.torch, "Torch");
+    paintToggle($("rEffZoom"), remote.efficientZoom, "Scale down with zoom");
     $("rTorch").disabled = !remote.torchAvailable || !conn || !conn.open;
     if (document.activeElement !== $("rVolume")) $("rVolume").value = remote.volume;
     $("rInfo").textContent = remote.info || "";
@@ -820,6 +869,7 @@ function initWatch(targetId) {
     paintToggle($("wCamera"), mine.camera, "My camera");
     paintToggle($("wMic"), mine.mic, "My mic (talk)");
     paintToggle($("wSpeaker"), mine.speaker, "My speaker");
+    paintToggle($("wEffZoom"), mine.efficientZoom, "Scale down with zoom");
     $("wInfo").textContent = myVideoTrack
       ? describeInfo(myVideoTrack)
       : "Turn on My camera to see its settings.";
@@ -838,19 +888,26 @@ function initWatch(targetId) {
                          myVideoTrack = track;
                          const st = track.getSettings ? track.getSettings() : {};
                          if (st.facingMode) mine.facing = st.facingMode;
+                         mine.zoom = st.zoom || 1;
+                         applyEncoding(call, mine.zoom, mine.baseRes,
+                                       mine.efficientZoom);
                          $("selfVideo").srcObject = new MediaStream([track]);
                        } else {
                          await applySetting({
                            getVideoTracks: () => myVideoTrack ? [myVideoTrack] : [],
                            getAudioTracks: () => myMicTrack ? [myMicTrack] : []
                          }, key, value);
+                         if (key === "zoom") mine.zoom = +value;
+                         if (key === "_res") mine.baseRes = +value;
+                         applyEncoding(call, mine.zoom, mine.baseRes,
+                                       mine.efficientZoom);
                        }
                      } catch (e) { status("Setting failed: " + e.message); }
                      paintMine();
                    });
   }
   function setRemoteEnabled(on) {
-    for (const id of ["rVideo","rMic","rSpeaker","rFlip","rVolume"])
+    for (const id of ["rVideo","rMic","rSpeaker","rFlip","rVolume","rEffZoom"])
       $(id).disabled = !on;
     if (!on) $("rTorch").disabled = true; else paintRemote();
   }
@@ -993,6 +1050,7 @@ function initWatch(targetId) {
   $("rSpeaker").onclick = () => sendCmd("speaker", !remote.speaker);
   $("rTorch").onclick = () => sendCmd("torch", !remote.torch);
   $("rFlip").onclick = () => sendCmd("flip");
+  $("rEffZoom").onclick = () => sendCmd("effzoom", !remote.efficientZoom);
   $("rVolume").oninput = e => sendCmd("volume", e.target.value);
   $("rPicture").onclick = () => {
     const v = $("remoteVideo");
@@ -1051,6 +1109,8 @@ function initWatch(targetId) {
       if (myVideoTrack) myVideoTrack.stop();
       myVideoTrack = track;
       $("selfVideo").srcObject = new MediaStream([track]);
+      mine.zoom = (track.getSettings && track.getSettings().zoom) || 1;
+      applyEncoding(call, mine.zoom, mine.baseRes, mine.efficientZoom);
       paintMine();
     } catch (e) { status("Flip failed: " + e.message); }
   };
@@ -1078,6 +1138,11 @@ function initWatch(targetId) {
     else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
   };
   $("wReconnect").onclick = () => { backoff = 2000; dial(); };
+  $("wEffZoom").onclick = () => {
+    mine.efficientZoom = !mine.efficientZoom;
+    paintMine();
+    applyEncoding(call, mine.zoom, mine.baseRes, mine.efficientZoom);
+  };
 }
 </script>
 </body>

@@ -48,7 +48,13 @@ exposes its separate lenses as separate cameras, a Lens/camera picker
 appears too — that is the only true optical-zoom route on the web; the
 Zoom slider is the browser/HAL zoom constraint, which is digital crop
 on most phones (some logical multi-cameras switch lenses inside the
-HAL as zoom rises, but the web API can't tell you if yours does). The list is
+HAL as zoom rises, but the web API can't tell you if yours does).
+**Scale down with zoom** (on by default, both devices): as zoom rises,
+the sender scales its encoded resolution down by the zoom factor
+(720p at 4× sends ~180p) and caps bitrate to match, instead of sending
+upsampled full-height frames. Turn it off if the zoomed picture is
+visibly sharper at full height — that means the HAL is cropping from a
+high-res sensor readout with real detail to spare. The list is
 generated per device, so the two phones may show different settings;
 the camera phone shows the same list locally. Manual values (focus
 distance, exposure time, color temperature) generally only take effect
