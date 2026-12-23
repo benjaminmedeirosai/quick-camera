@@ -13,9 +13,11 @@ static page on GitHub Pages — `index.html` is the whole app.
 2. On the camera phone, open that URL and tap **This phone is the camera**,
    then **Start camera**. Grant camera + mic. Bookmark the `?cam` page.
    On later loads it restarts by itself if permission is still granted.
-3. Scan the QR it shows with your phone. That opens the watch page;
-   bookmark it. You only scan once — the room ID persists on the camera
-   phone until you reset it.
+3. Scan the QR it shows with your phone, tap Watch, then tap
+   **Approve** on the camera phone. That pairs your phone; bookmark the
+   watch page. You only scan once per device — later visits authenticate
+   with the device's own key. Repeat with a fresh QR for each additional
+   viewer (the QR rotates after every pairing).
 
 ## Controls
 
@@ -73,19 +75,23 @@ when the matching mode is set to manual.
 
 ## Privacy / security
 
-Address and secret are separate. The room ID (random 128-bit, generated
-on the camera phone) is just the PeerJS address: the broker sees it, it
-sits in the URL query string, and peer listing is off by default on the
-PeerJS cloud — but none of that matters, because knowing it grants
-nothing. The watch link also carries a separate 128-bit key in the URL
-fragment (never sent to the hosting server). Before answering a call or
-accepting any command, the camera sends a random nonce and requires an
-HMAC-SHA256 proof of the key; the key itself never crosses the wire.
-Anyone with the full link can still watch, listen, and talk — don't
-share it; use **Reset room ID** on the camera phone to rotate both ID
-and key (new QR, old link dead). Media and data are DTLS/SRTP-encrypted
-peer-to-peer; the broker sees signaling metadata (peer IDs, IPs), not
-content.
+Full pairing, like a smart-home device. The room ID (random 128-bit)
+is only the PeerJS address: the broker sees it, peer listing is off by
+default on the PeerJS cloud, and knowing or guessing it grants nothing.
+Each watching device generates its own ECDSA P-256 keypair; the private
+key never leaves that device (IndexedDB, non-extractable). Pairing a
+new device takes three things: scan the QR (which carries a one-time
+pairing token in the URL fragment, rotated after every pairing), the
+device presents its public key with a signature proving possession,
+and someone taps **Approve** on the camera phone. After that, the
+camera answers only paired devices, verifying a signature over a fresh
+nonce on every connection — calls from unpaired devices are held
+unanswered and dropped, and commands from them are ignored. Paired
+devices are listed on the camera phone and can be renamed or revoked
+(revoking also drops a live connection). **Reset room** rotates the
+room ID and removes all pairings. Media and data are
+DTLS/SRTP-encrypted peer-to-peer; the broker sees signaling metadata
+(peer IDs, IPs), not content.
 
 ## Limits
 

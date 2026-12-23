@@ -110,11 +110,10 @@
     <button id="goWatch">Watch</button>
     <button id="resumeWatch" class="hidden">Resume last camera</button>
   </div>
-  <p class="note">The room ID is just the address; the key in the link
-     (after the #) is the password, proven by challenge-response before
-     the camera answers. Anyone with the full link can watch and talk —
-     keep it to yourself, and reset the room on the camera phone if it
-     ever leaks.</p>
+  <p class="note">Pairing: scan the camera's QR once and approve on the
+     camera phone. This device gets its own keypair identity; the camera
+     only answers paired devices. Knowing the room ID alone grants
+     nothing, and paired devices can be revoked on the camera phone.</p>
 </section>
 
 <!-- ============ CAMERA ============ -->
@@ -155,9 +154,24 @@
     </div>
     <div class="info" id="cInfo"></div>
     <div class="settings" id="cSettings"></div>
+    <h2>Pairing</h2>
+    <div id="pairPending" class="hidden">
+      <p><b>Pairing request</b> from a new device
+         (<span id="pairPendingId"></span>). Approve only if that's you,
+         scanning the QR right now.</p>
+      <div class="grid">
+        <button id="pairApprove" class="primary">Approve</button>
+        <button id="pairDeny">Deny</button>
+      </div>
+    </div>
+    <div class="status" id="pairedStatus"></div>
+    <div id="pairedList" class="stack"></div>
+    <div class="grid" style="margin-top:10px">
+      <button id="cNewPair" class="wide">New pairing QR (old QR dies)</button>
+    </div>
     <h2>Room</h2>
     <div class="grid">
-      <button id="cReset" class="wide">Reset room ID (new QR, old link dies)</button>
+      <button id="cReset" class="wide">Reset room (new QR, paired devices removed)</button>
     </div>
     <p class="note">Every control here can also be driven from the watching
        phone. Speaker controls the talkback voice coming out of this phone.</p>
@@ -248,15 +262,78 @@ function randomHex(n) {
   return [...crypto.getRandomValues(new Uint8Array(n))]
     .map(b => b.toString(16).padStart(2, "0")).join("");
 }
-async function hmacHex(keyHex, msg) {
-  const keyBytes = new Uint8Array(
-    keyHex.match(/../g).map(h => parseInt(h, 16)));
-  const key = await crypto.subtle.importKey(
-    "raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+/* ---- pairing identity ----
+   Each viewer device generates an ECDSA P-256 keypair once; the private
+   key stays in IndexedDB on that device (non-extractable). Pairing
+   registers the public key on the camera phone after a one-time token
+   from the QR plus an approval tap there. Later connections sign the
+   camera's nonce; the camera verifies against the paired list. */
+function b64url(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function unb64url(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), c => c.charCodeAt(0));
+}
+async function viewerIdOf(jwk) {
+  const hash = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(jwk.x + "." + jwk.y));
+  return [...new Uint8Array(hash)]
+    .map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+function idbGet(key) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("quick-camera", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("kv");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const req = open.result.transaction("kv").objectStore("kv").get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    };
+  });
+}
+function idbSet(key, value) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("quick-camera", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("kv");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const req = open.result.transaction("kv", "readwrite")
+        .objectStore("kv").put(value, key);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    };
+  });
+}
+async function getIdentity() {
+  let id = await idbGet("identity").catch(() => null);
+  if (!id) {
+    const pair = await crypto.subtle.generateKey(
+      { name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+    const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+    id = { privateKey: pair.privateKey, publicJwk: jwk,
+           viewerId: await viewerIdOf(jwk) };
+    await idbSet("identity", id);
+  }
+  return id;
+}
+async function signNonce(identity, nonce) {
   const sig = await crypto.subtle.sign(
-    "HMAC", key, new TextEncoder().encode(msg));
-  return [...new Uint8Array(sig)]
-    .map(b => b.toString(16).padStart(2, "0")).join("");
+    { name: "ECDSA", hash: "SHA-256" }, identity.privateKey,
+    new TextEncoder().encode(nonce));
+  return b64url(sig);
+}
+async function verifyProof(jwk, nonce, proof) {
+  try {
+    const key = await crypto.subtle.importKey(
+      "jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    return await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" }, key, unb64url(proof),
+      new TextEncoder().encode(nonce));
+  } catch (e) { return false; }
 }
 function paintToggle(btn, on, label) {
   btn.classList.toggle("on", !!on);
@@ -486,9 +563,9 @@ function renderSettings(el, descriptors, onSet) {
 
 /* ================= routing ================= */
 const watchId = params.get("watch");
-const watchKey = new URLSearchParams(location.hash.slice(1)).get("k");
+const pairToken = new URLSearchParams(location.hash.slice(1)).get("pair");
 if (params.has("cam")) initCamera();
-else if (watchId) initWatch(watchId, watchKey);
+else if (watchId) initWatch(watchId, pairToken);
 else initHome();
 
 function initHome() {
@@ -497,10 +574,10 @@ function initHome() {
   const go = () => {
     let v = $("watchInput").value.trim();
     const m = v.match(/[?&]watch=([^&#\s]+)/);
-    const k = v.match(/[#&]k=([^&\s]+)/);
+    const k = v.match(/[#&]pair=([^&\s]+)/);
     if (m) v = decodeURIComponent(m[1]);
     if (v) location.href = location.pathname + "?watch=" +
-      encodeURIComponent(v) + (k ? "#k=" + encodeURIComponent(k[1]) : "");
+      encodeURIComponent(v) + (k ? "#pair=" + encodeURIComponent(k[1]) : "");
   };
   $("goWatch").onclick = go;
   $("watchInput").addEventListener("keydown", e => { if (e.key === "Enter") go(); });
@@ -508,9 +585,7 @@ function initHome() {
   if (last) {
     $("resumeWatch").classList.remove("hidden");
     $("resumeWatch").onclick = () => {
-      const k = localStorage.getItem("qc-last-key");
-      location.href = location.pathname + "?watch=" + encodeURIComponent(last) +
-        (k ? "#k=" + encodeURIComponent(k) : "");
+      location.href = location.pathname + "?watch=" + encodeURIComponent(last);
     };
   }
 }
@@ -523,19 +598,21 @@ function initCamera() {
     roomId = "qc-" + randomHex(16);
     localStorage.setItem("qc-room", roomId);
   }
-  /* The room ID is only the address: it is visible to the PeerJS broker
-     and sits in the URL query. The key is the actual secret — it rides
-     in the URL fragment (never sent to the hosting server), and a viewer
-     must prove possession via HMAC challenge-response before the camera
-     answers its call or accepts commands. Knowing/scanning the room ID
-     alone gets you nothing. */
-  let roomKey = localStorage.getItem("qc-key");
-  if (!roomKey) {
-    roomKey = randomHex(16);
-    localStorage.setItem("qc-key", roomKey);
-  }
-  const watchUrl = location.origin + location.pathname +
-                   "?watch=" + encodeURIComponent(roomId) + "#k=" + roomKey;
+  /* The room ID is only the address: visible to the PeerJS broker, in
+     the URL query, grants nothing by itself. Access requires pairing:
+     the QR carries a one-time pairing token (URL fragment, never sent
+     to the hosting server); a new viewer presents it plus its public
+     key, someone taps Approve here, and that device is registered.
+     Later connections sign a nonce with the device's private key.
+     The token rotates after every successful pairing. */
+  let pairToken = randomHex(16);
+  const watchUrl = () => location.origin + location.pathname +
+    "?watch=" + encodeURIComponent(roomId) + "#pair=" + pairToken;
+  let paired = [];
+  try { paired = JSON.parse(localStorage.getItem("qc-paired") || "[]"); }
+  catch (e) { paired = []; }
+  const savePaired = () =>
+    localStorage.setItem("qc-paired", JSON.stringify(paired));
 
   const state = { video: true, mic: true, speaker: true, volume: 1,
                   facing: "environment", torch: false, torchAvailable: false,
@@ -546,6 +623,7 @@ function initCamera() {
   const calls = new Map();   // peerId -> media call
   const authed = new Set();  // peerIds that proved the key
   const pendingCalls = new Map();  // peerId -> call held until auth
+  const connViewer = new Map();    // peerId -> paired viewerId
   const tiles = new Map();   // peerId -> <video> playing that viewer's stream
 
   const status = html => { $("camStatus").innerHTML = html;
@@ -595,6 +673,88 @@ function initCamera() {
       if (state.speaker) v.play().catch(() => {});
     }
   }
+
+  function drawPairQr() {
+    $("watchLink").textContent = watchUrl();
+    $("qr").innerHTML = "";
+    new QRCode($("qr"), { text: watchUrl(), width: 152, height: 152,
+                          correctLevel: QRCode.CorrectLevel.M });
+  }
+  function rotatePairToken() {
+    pairToken = randomHex(16);
+    drawPairQr();
+  }
+  function renderPaired() {
+    $("pairedStatus").textContent = paired.length
+      ? paired.length + " paired device" + (paired.length === 1 ? "" : "s")
+      : "No paired devices yet — scan the QR with the watching phone.";
+    const list = $("pairedList");
+    list.innerHTML = "";
+    for (const dev of paired) {
+      const row = document.createElement("div");
+      row.className = "grid";
+      const name = document.createElement("button");
+      name.textContent = dev.name + " · " + dev.viewerId.slice(0, 8);
+      name.title = "Rename";
+      name.onclick = () => {
+        const n = prompt("Name for this device:", dev.name);
+        if (n) { dev.name = n; savePaired(); renderPaired(); }
+      };
+      const revoke = document.createElement("button");
+      revoke.textContent = "Revoke";
+      revoke.onclick = () => {
+        if (!confirm("Revoke " + dev.name + "? It will need to pair again."))
+          return;
+        paired = paired.filter(d => d.viewerId !== dev.viewerId);
+        savePaired(); renderPaired();
+        for (const [peerId, vid] of connViewer)
+          if (vid === dev.viewerId) {
+            authed.delete(peerId);
+            const c = conns.get(peerId); if (c) c.close();
+            const call = calls.get(peerId); if (call) call.close();
+          }
+      };
+      row.appendChild(name); row.appendChild(revoke);
+      list.appendChild(row);
+    }
+  }
+  let pendingPair = null;   // {conn, viewerId, jwk, name, timer}
+  function requestPairApproval(conn, viewerId, jwk, name) {
+    if (pendingPair) clearTimeout(pendingPair.timer);
+    pendingPair = { conn, viewerId, jwk, name,
+      timer: setTimeout(() => resolvePair(false), 90000) };
+    $("pairPendingId").textContent = viewerId.slice(0, 8);
+    $("pairPending").classList.remove("hidden");
+    $("dim").classList.add("hidden");   // wake screen for the approval
+    conn.send({ type: "pair-pending" });
+  }
+  function resolvePair(approved) {
+    if (!pendingPair) return;
+    const { conn, viewerId, jwk, name, timer } = pendingPair;
+    clearTimeout(timer);
+    pendingPair = null;
+    $("pairPending").classList.add("hidden");
+    if (!approved) {
+      conn.send({ type: "auth-failed", reason: "denied" });
+      const held = pendingCalls.get(conn.peer);
+      if (held) { pendingCalls.delete(conn.peer); held.close(); }
+      setTimeout(() => conn.close(), 250);
+      return;
+    }
+    const existing = paired.find(d => d.viewerId === viewerId);
+    if (existing) { existing.jwk = jwk; existing.lastSeen = Date.now(); }
+    else paired.push({ viewerId, jwk, name: name || "Viewer",
+                       pairedAt: Date.now(), lastSeen: Date.now() });
+    savePaired(); renderPaired();
+    rotatePairToken();   // QR token is one-time
+    authed.add(conn.peer);
+    connViewer.set(conn.peer, viewerId);
+    conn.send({ type: "paired-ok" });
+    conn.send({ type: "state", state: snapshotState() });
+    const held = pendingCalls.get(conn.peer);
+    if (held) { pendingCalls.delete(conn.peer); answerCallRef(held); }
+  }
+  let answerCallRef = () => {};
 
   async function apply(cmd, value) {
     if (!stream) return;
@@ -673,9 +833,8 @@ function initCamera() {
     $("localVideo").srcObject = stream;
     $("camStart").classList.add("hidden");
     $("camLive").classList.remove("hidden");
-    $("watchLink").textContent = watchUrl;
-    new QRCode($("qr"), { text: watchUrl, width: 152, height: 152,
-                          correctLevel: QRCode.CorrectLevel.M });
+    drawPairQr();
+    renderPaired();
     keepAwake();
     snapshotState();
     paint();
@@ -691,6 +850,7 @@ function initCamera() {
       else if (err.type !== "peer-unavailable")
         status("Connection error: " + err.type + " (retrying automatically)");
     });
+    answerCallRef = answerCall;
     function answerCall(call) {
       call.answer(stream);
       calls.set(call.peer, call);
@@ -726,18 +886,34 @@ function initCamera() {
       conn.on("data", async msg => {
         if (!msg) return;
         if (msg.type === "auth") {
-          const expected = await hmacHex(roomKey, nonce);
-          if (msg.proof === expected) {
+          const dev = paired.find(d => d.viewerId === msg.viewerId);
+          if (dev && await verifyProof(dev.jwk, nonce, msg.proof)) {
+            dev.lastSeen = Date.now(); savePaired();
             authed.add(conn.peer);
+            connViewer.set(conn.peer, dev.viewerId);
             conn.send({ type: "state", state: snapshotState() });
             const held = pendingCalls.get(conn.peer);
             if (held) { pendingCalls.delete(conn.peer); answerCall(held); }
           } else {
-            conn.send({ type: "auth-failed" });
+            conn.send({ type: "auth-failed", reason: "not-paired" });
             const held = pendingCalls.get(conn.peer);
             if (held) { pendingCalls.delete(conn.peer); held.close(); }
             setTimeout(() => conn.close(), 250);
           }
+          return;
+        }
+        if (msg.type === "pair") {
+          const viewerId = msg.jwk ? await viewerIdOf(msg.jwk) : "";
+          const ok = msg.token === pairToken && viewerId &&
+                     await verifyProof(msg.jwk, nonce, msg.proof);
+          if (!ok) {
+            conn.send({ type: "auth-failed", reason: "bad-pair-token" });
+            const held = pendingCalls.get(conn.peer);
+            if (held) { pendingCalls.delete(conn.peer); held.close(); }
+            setTimeout(() => conn.close(), 250);
+            return;
+          }
+          requestPairApproval(conn, viewerId, msg.jwk, msg.name);
           return;
         }
         if (!authed.has(conn.peer)) return;   // no key, no service
@@ -749,7 +925,8 @@ function initCamera() {
           if (tile) tile.style.display = msg.video ? "" : "none";
         }
       });
-      const drop = () => { conns.delete(conn.peer); authed.delete(conn.peer); };
+      const drop = () => { conns.delete(conn.peer); authed.delete(conn.peer);
+                            connViewer.delete(conn.peer); };
       conn.on("close", drop); conn.on("error", drop);
     });
     peer.on("call", call => {
@@ -763,7 +940,7 @@ function initCamera() {
           pendingCalls.delete(call.peer);
           call.close();
         }
-      }, 10000);
+      }, 120000);   // long enough for a human approval tap
     });
     viewerCount();
   }
@@ -775,19 +952,22 @@ function initCamera() {
   $("cTorch").onclick = () => apply("torch", !state.torch);
   $("cFlip").onclick = () => apply("flip");
   $("cEffZoom").onclick = () => apply("effzoom", !state.efficientZoom);
+  $("pairApprove").onclick = () => resolvePair(true);
+  $("pairDeny").onclick = () => resolvePair(false);
+  $("cNewPair").onclick = () => rotatePairToken();
   $("cVolume").oninput = e => apply("volume", e.target.value);
   $("cDim").onclick = () => $("dim").classList.remove("hidden");
   $("dim").onclick = () => $("dim").classList.add("hidden");
   $("copyLink").onclick = async () => {
-    try { await navigator.clipboard.writeText(watchUrl);
+    try { await navigator.clipboard.writeText(watchUrl());
           $("copyLink").textContent = "Copied"; }
-    catch (e) { prompt("Watch link:", watchUrl); }
+    catch (e) { prompt("Pairing link:", watchUrl()); }
     setTimeout(() => $("copyLink").textContent = "Copy watch link", 2000);
   };
   $("cReset").onclick = () => {
     if (confirm("Reset the room ID? The current QR and watch link stop working."))
       { localStorage.removeItem("qc-room");
-        localStorage.removeItem("qc-key"); location.reload(); }
+        localStorage.removeItem("qc-paired"); location.reload(); }
   };
 
   // Plugged-in phone rebooted / page reloaded: if permission is already
@@ -802,10 +982,10 @@ function initCamera() {
 }
 
 /* ================= watch ================= */
-function initWatch(targetId, key) {
+function initWatch(targetId, pairToken) {
   $("watchView").classList.remove("hidden");
   localStorage.setItem("qc-last-watch", targetId);
-  if (key) localStorage.setItem("qc-last-key", key);
+  let identity = null;
   const remote = { video: true, mic: true, speaker: true, volume: 1,
                    torch: false, torchAvailable: false,
                    settings: [], info: "", efficientZoom: true };
@@ -1043,17 +1223,36 @@ function initWatch(targetId, key) {
     conn = peer.connect(targetId, { reliable: true });
     conn.on("open", () => {
       if (gen !== generation) return;
-      status("Connected — proving key…");
+      status(pairToken ? "Connected — requesting pairing…"
+                       : "Connected — proving identity…");
     });
     conn.on("data", async msg => {
       if (gen !== generation || !msg) return;
       if (msg.type === "auth-challenge") {
-        if (key) conn.send({ type: "auth",
-                             proof: await hmacHex(key, msg.nonce) });
+        const proof = await signNonce(identity, msg.nonce);
+        if (pairToken)
+          conn.send({ type: "pair", token: pairToken,
+                      jwk: identity.publicJwk, proof,
+                      name: /Android/.test(navigator.userAgent)
+                            ? "Android viewer" : "Viewer" });
+        else
+          conn.send({ type: "auth", viewerId: identity.viewerId, proof });
+      } else if (msg.type === "pair-pending") {
+        status("Pairing requested — tap <b>Approve</b> on the camera phone.");
+      } else if (msg.type === "paired-ok") {
+        pairToken = null;
+        history.replaceState(null, "", location.pathname + location.search);
+        status("<b>Paired.</b> This device is now trusted; bookmark this " +
+               "page — no QR needed again.");
       } else if (msg.type === "auth-failed") {
         authFailed = true;
-        status("<b>Key rejected.</b> This link's key doesn't match the " +
-               "camera — rescan the QR on the camera phone.");
+        status(msg.reason === "denied"
+          ? "<b>Pairing denied</b> on the camera phone."
+          : msg.reason === "bad-pair-token"
+          ? "<b>Pairing QR expired or already used.</b> Scan the current " +
+            "QR on the camera phone."
+          : "<b>This device isn't paired.</b> Scan the QR on the camera " +
+            "phone to pair it.");
       } else if (msg.type === "state") {
         Object.assign(remote, msg.state); paintRemote();
         setRemoteEnabled(true);
@@ -1093,14 +1292,15 @@ function initWatch(targetId, key) {
     }
   }
 
-  function start() {
+  async function start() {
     if (started) return;
-    if (!key) {
-      status("<b>This link has no key.</b> Scan the QR on the camera " +
-             "phone — the key is in the QR link, not the room ID alone.");
+    started = true;
+    try { identity = await getIdentity(); }
+    catch (e) {
+      started = false;
+      status("Couldn't create this device's identity: " + e.message);
       return;
     }
-    started = true;
     $("startWatch").classList.add("hidden");
     $("watchPanel").classList.remove("hidden");
     makeOutbound();
