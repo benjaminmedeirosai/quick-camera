@@ -39,6 +39,16 @@ From the watching phone you control **both** devices:
 Camera/mic permissions on the watching phone are only requested the
 first time you turn each on.
 
+Under each device's controls, every setting that phone's camera/mic
+actually exposes (via `getCapabilities()`) gets a control: resolution,
+frame rate, zoom, focus/exposure/white-balance modes and their manual
+values, brightness/contrast/etc. where supported, pan/tilt where
+supported, and mic echo-cancel/noise-suppress/auto-gain. The list is
+generated per device, so the two phones may show different settings;
+the camera phone shows the same list locally. Manual values (focus
+distance, exposure time, color temperature) generally only take effect
+when the matching mode is set to manual.
+
 ## Keeping the camera alive
 
 - Keep the camera page in the foreground and the phone plugged in.

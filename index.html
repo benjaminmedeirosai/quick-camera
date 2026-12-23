@@ -55,6 +55,17 @@
     padding:8px; margin:8px 0}
   .stack{display:grid; gap:10px; margin-top:14px}
   .note{font-size:.85rem; color:var(--faint)}
+  .settings{margin-top:10px; display:grid; gap:2px}
+  .setrow{display:grid; grid-template-columns:118px 1fr 52px; align-items:center;
+    gap:10px; min-height:44px}
+  .setrow label{color:var(--muted); font-size:.9rem}
+  .setrow .val{color:var(--faint); font-size:.85rem; text-align:right;
+    font-variant-numeric:tabular-nums}
+  .setrow select{width:100%; font:inherit; color:var(--text);
+    background:var(--panel2); border:1px solid var(--line); border-radius:10px;
+    padding:10px; min-height:44px}
+  .setrow button.toggle{min-height:44px; padding:8px 10px 8px 32px}
+  .info{color:var(--faint); font-size:.85rem; margin-top:8px}
   /* viewer */
   #watchView{position:fixed; inset:0; display:flex; flex-direction:column;
     background:#000}
@@ -139,6 +150,8 @@
         <input id="cVolume" type="range" min="0" max="1" step="0.05" value="1">
       </div>
     </div>
+    <div class="info" id="cInfo"></div>
+    <div class="settings" id="cSettings"></div>
     <h2>Room</h2>
     <div class="grid">
       <button id="cReset" class="wide">Reset room ID (new QR, old link dies)</button>
@@ -172,6 +185,8 @@
         <input id="rVolume" type="range" min="0" max="1" step="0.05" value="1" disabled>
       </div>
     </div>
+    <div class="info" id="rInfo"></div>
+    <div class="settings" id="rSettings"></div>
     <h2>Capture</h2>
     <div class="status" id="bufferStatus">Buffer: waiting for stream…</div>
     <div class="grid">
@@ -194,6 +209,8 @@
         <input id="wVolume" type="range" min="0" max="1" step="0.05" value="1">
       </div>
     </div>
+    <div class="info" id="wInfo"></div>
+    <div class="settings" id="wSettings"></div>
     <p class="note">My camera and mic start off and only ask permission when
        you first turn them on. "Dog cam → Speaker" is your voice coming out
        of the camera phone.</p>
@@ -259,6 +276,151 @@ function replaceSenderTrack(call, track) {
   if (sender) sender.replaceTrack(track).catch(() => {});
 }
 
+/* ---- camera/mic settings, generated from what the device exposes ----
+   describeSettings() turns a track's getCapabilities()/getSettings() into
+   plain descriptors that can cross the data connection; renderSettings()
+   builds controls from descriptors on either side; applySetting() applies
+   one on the device that owns the track. Only settings the hardware /
+   browser actually reports appear, so the list differs per phone. */
+const RANGE_SETTINGS = [
+  ["zoom", "Zoom"], ["focusDistance", "Focus distance"],
+  ["exposureCompensation", "Exposure ±"], ["exposureTime", "Exposure time"],
+  ["iso", "ISO"], ["colorTemperature", "Color temp"],
+  ["brightness", "Brightness"], ["contrast", "Contrast"],
+  ["saturation", "Saturation"], ["sharpness", "Sharpness"],
+  ["pan", "Pan"], ["tilt", "Tilt"]
+];
+const SELECT_SETTINGS = [
+  ["focusMode", "Focus mode"], ["exposureMode", "Exposure mode"],
+  ["whiteBalanceMode", "White balance"], ["resizeMode", "Resize mode"]
+];
+const AUDIO_SETTINGS = [
+  ["echoCancellation", "Echo cancel"], ["noiseSuppression", "Noise suppress"],
+  ["autoGainControl", "Auto gain"]
+];
+function describeSettings(vTrack, aTrack) {
+  const out = [];
+  if (vTrack) {
+    const caps = vTrack.getCapabilities ? vTrack.getCapabilities() : {};
+    const cur = vTrack.getSettings ? vTrack.getSettings() : {};
+    const heights = [480, 720, 1080]
+      .filter(h => !caps.height || h <= caps.height.max);
+    if (heights.length > 1)
+      out.push({ key: "_res", label: "Resolution", type: "select",
+                 options: heights.map(String),
+                 optionLabels: heights.map(h => h + "p"),
+                 value: String(heights.reduce((best, h) =>
+                   Math.abs(h - (cur.height || 720)) <
+                   Math.abs(best - (cur.height || 720)) ? h : best)) });
+    const rates = [15, 24, 30]
+      .filter(f => !caps.frameRate || f <= caps.frameRate.max);
+    if (rates.length > 1)
+      out.push({ key: "_fps", label: "Frame rate", type: "select",
+                 options: rates.map(String),
+                 optionLabels: rates.map(f => f + " fps"),
+                 value: String(rates.reduce((best, f) =>
+                   Math.abs(f - (cur.frameRate || 24)) <
+                   Math.abs(best - (cur.frameRate || 24)) ? f : best)) });
+    for (const [key, label] of RANGE_SETTINGS) {
+      const c = caps[key];
+      if (c && typeof c.max === "number" && c.max > c.min)
+        out.push({ key, label, type: "range", min: c.min, max: c.max,
+                   step: c.step || (c.max - c.min) / 100,
+                   value: cur[key] !== undefined ? cur[key] : c.min });
+    }
+    for (const [key, label] of SELECT_SETTINGS) {
+      const c = caps[key];
+      if (Array.isArray(c) && c.length > 1)
+        out.push({ key, label, type: "select", options: c,
+                   value: cur[key] !== undefined ? cur[key] : c[0] });
+    }
+  }
+  if (aTrack) {
+    const caps = aTrack.getCapabilities ? aTrack.getCapabilities() : {};
+    const cur = aTrack.getSettings ? aTrack.getSettings() : {};
+    for (const [key, label] of AUDIO_SETTINGS)
+      if (caps[key] !== undefined)
+        out.push({ key, label, type: "toggle", value: !!cur[key] });
+  }
+  return out;
+}
+function describeInfo(vTrack) {
+  if (!vTrack || !vTrack.getSettings) return "";
+  const s = vTrack.getSettings();
+  const bits = [];
+  if (s.width && s.height) bits.push(s.width + "×" + s.height);
+  if (s.frameRate) bits.push(Math.round(s.frameRate) + " fps");
+  if (s.facingMode) bits.push(s.facingMode === "environment" ? "rear" : "front");
+  if (vTrack.label) bits.push(vTrack.label);
+  return bits.join(" · ");
+}
+async function applySetting(stream, key, value) {
+  const vTrack = stream.getVideoTracks()[0];
+  const aTrack = stream.getAudioTracks()[0];
+  if (key === "_res") {
+    const h = +value;
+    await vTrack.applyConstraints(
+      { width: { ideal: Math.round(h * 16 / 9) }, height: { ideal: h } });
+  } else if (key === "_fps") {
+    await vTrack.applyConstraints({ frameRate: { ideal: +value } });
+  } else if (AUDIO_SETTINGS.some(([k]) => k === key)) {
+    if (aTrack) await aTrack.applyConstraints({ advanced: [{ [key]: !!value }] });
+  } else {
+    const num = RANGE_SETTINGS.some(([k]) => k === key);
+    await vTrack.applyConstraints(
+      { advanced: [{ [key]: num ? +value : value }] });
+  }
+}
+function fmtVal(v) {
+  return typeof v === "number"
+    ? String(Math.round(v * 100) / 100) : String(v);
+}
+function renderSettings(el, descriptors, onSet) {
+  const sig = JSON.stringify(descriptors || []);
+  if (el.dataset.sig === sig) return;   // don't rebuild under a dragging thumb
+  el.dataset.sig = sig;
+  el.innerHTML = "";
+  for (const d of descriptors || []) {
+    const row = document.createElement("div");
+    row.className = "setrow";
+    const lab = document.createElement("label");
+    lab.textContent = d.label;
+    row.appendChild(lab);
+    const val = document.createElement("span");
+    val.className = "val";
+    if (d.type === "range") {
+      const input = document.createElement("input");
+      input.type = "range";
+      input.min = d.min; input.max = d.max; input.step = d.step;
+      input.value = d.value;
+      val.textContent = fmtVal(d.value);
+      input.oninput = () => val.textContent = fmtVal(+input.value);
+      input.onchange = () => onSet(d.key, +input.value);
+      row.appendChild(input);
+    } else if (d.type === "select") {
+      const sel = document.createElement("select");
+      d.options.forEach((opt, i) => {
+        const o = document.createElement("option");
+        o.value = opt;
+        o.textContent = (d.optionLabels && d.optionLabels[i]) || opt;
+        sel.appendChild(o);
+      });
+      sel.value = d.value;
+      sel.onchange = () => onSet(d.key, sel.value);
+      row.appendChild(sel);
+    } else if (d.type === "toggle") {
+      const btn = document.createElement("button");
+      btn.className = "toggle";
+      paintToggle(btn, d.value, d.label);
+      lab.textContent = "";
+      btn.onclick = () => onSet(d.key, !d.value);
+      row.appendChild(btn);
+    }
+    row.appendChild(val);
+    el.appendChild(row);
+  }
+}
+
 /* ================= routing ================= */
 const watchId = params.get("watch");
 if (params.has("cam")) initCamera();
@@ -297,7 +459,8 @@ function initCamera() {
                    "?watch=" + encodeURIComponent(roomId);
 
   const state = { video: true, mic: true, speaker: true, volume: 1,
-                  facing: "environment", torch: false, torchAvailable: false };
+                  facing: "environment", torch: false, torchAvailable: false,
+                  settings: [], info: "" };
   let stream = null, peer = null, started = false, dimTimer = null;
   const conns = new Map();   // peerId -> data connection
   const calls = new Map();   // peerId -> media call
@@ -316,8 +479,20 @@ function initCamera() {
     paintToggle($("cTorch"), state.torch, "Torch");
     $("cTorch").disabled = !state.torchAvailable;
     if (document.activeElement !== $("cVolume")) $("cVolume").value = state.volume;
+    $("cInfo").textContent = state.info;
+    renderSettings($("cSettings"), state.settings,
+                   (key, value) => apply("setting", { key, value }));
+  }
+  function snapshotState() {
+    if (stream) {
+      state.settings = describeSettings(stream.getVideoTracks()[0],
+                                        stream.getAudioTracks()[0]);
+      state.info = describeInfo(stream.getVideoTracks()[0]);
+    }
+    return state;
   }
   function broadcast() {
+    snapshotState();
     paint();
     for (const c of conns.values())
       if (c.open) c.send({ type: "state", state });
@@ -339,6 +514,7 @@ function initCamera() {
       else if (cmd === "mic") { state.mic = !!value; if (aTrack) aTrack.enabled = state.mic; }
       else if (cmd === "speaker") { state.speaker = !!value; applySpeaker(); }
       else if (cmd === "volume") { state.volume = Math.min(1, Math.max(0, +value || 0)); applySpeaker(); }
+      else if (cmd === "setting") await applySetting(stream, value.key, value.value);
       else if (cmd === "torch") {
         if (vTrack && state.torchAvailable) {
           await vTrack.applyConstraints({ advanced: [{ torch: !!value }] });
@@ -388,6 +564,7 @@ function initCamera() {
     new QRCode($("qr"), { text: watchUrl, width: 152, height: 152,
                           correctLevel: QRCode.CorrectLevel.M });
     keepAwake();
+    snapshotState();
     paint();
 
     peer = new Peer(roomId, PEER_OPTS);
@@ -402,11 +579,12 @@ function initCamera() {
     });
     peer.on("connection", conn => {
       conns.set(conn.peer, conn);
-      conn.on("open", () => conn.send({ type: "state", state }));
+      conn.on("open", () => conn.send({ type: "state", state: snapshotState() }));
       conn.on("data", msg => {
         if (!msg) return;
         if (msg.type === "cmd") apply(msg.cmd, msg.value);
-        else if (msg.type === "getState") conn.send({ type: "state", state });
+        else if (msg.type === "getState")
+          conn.send({ type: "state", state: snapshotState() });
         else if (msg.type === "viewerState") {
           const tile = tiles.get(conn.peer);
           if (tile) tile.style.display = msg.video ? "" : "none";
@@ -480,7 +658,8 @@ function initWatch(targetId) {
   $("watchView").classList.remove("hidden");
   localStorage.setItem("qc-last-watch", targetId);
   const remote = { video: true, mic: true, speaker: true, volume: 1,
-                   torch: false, torchAvailable: false };
+                   torch: false, torchAvailable: false,
+                   settings: [], info: "" };
   const mine = { camera: false, mic: false, speaker: true, volume: 1,
                  facing: "user" };
   let peer = null, conn = null, call = null, started = false;
@@ -599,11 +778,28 @@ function initWatch(targetId) {
     paintToggle($("rTorch"), remote.torch, "Torch");
     $("rTorch").disabled = !remote.torchAvailable || !conn || !conn.open;
     if (document.activeElement !== $("rVolume")) $("rVolume").value = remote.volume;
+    $("rInfo").textContent = remote.info || "";
+    renderSettings($("rSettings"), remote.settings,
+                   (key, value) => sendCmd("setting", { key, value }));
   }
   function paintMine() {
     paintToggle($("wCamera"), mine.camera, "My camera");
     paintToggle($("wMic"), mine.mic, "My mic (talk)");
     paintToggle($("wSpeaker"), mine.speaker, "My speaker");
+    $("wInfo").textContent = myVideoTrack
+      ? describeInfo(myVideoTrack)
+      : "Turn on My camera to see its settings.";
+    renderSettings($("wSettings"),
+                   describeSettings(myVideoTrack, myMicTrack),
+                   async (key, value) => {
+                     try {
+                       await applySetting({
+                         getVideoTracks: () => myVideoTrack ? [myVideoTrack] : [],
+                         getAudioTracks: () => myMicTrack ? [myMicTrack] : []
+                       }, key, value);
+                     } catch (e) { status("Setting failed: " + e.message); }
+                     paintMine();
+                   });
   }
   function setRemoteEnabled(on) {
     for (const id of ["rVideo","rMic","rSpeaker","rFlip","rVolume"])
@@ -806,6 +1002,7 @@ function initWatch(targetId) {
       if (myVideoTrack) myVideoTrack.stop();
       myVideoTrack = track;
       $("selfVideo").srcObject = new MediaStream([track]);
+      paintMine();
     } catch (e) { status("Flip failed: " + e.message); }
   };
   $("wMic").onclick = async () => {
