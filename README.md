@@ -1,0 +1,60 @@
+# Quick Camera
+
+A one-page WebRTC dog cam. An old Android phone stays plugged in as the
+camera; your phone watches it from anywhere. Signaling is PeerJS's public
+broker, media is peer-to-peer (STUN only, no TURN server). Hosted as a
+static page on GitHub Pages — `index.html` is the whole app.
+
+## Setup
+
+1. Enable GitHub Pages for this repo: Settings → Pages → deploy from
+   branch `main`, root. The app lands at
+   `https://benjaminmedeirosai.github.io/quick-camera/`
+2. On the camera phone, open that URL and tap **This phone is the camera**,
+   then **Start camera**. Grant camera + mic. Bookmark the `?cam` page.
+   On later loads it restarts by itself if permission is still granted.
+3. Scan the QR it shows with your phone. That opens the watch page;
+   bookmark it. You only scan once — the room ID persists on the camera
+   phone until you reset it.
+
+## Controls
+
+From the watching phone you control **both** devices:
+
+- **Dog cam**: camera on/off, mic on/off, speaker on/off + volume (your
+  voice coming out of the camera phone), flip front/rear, torch,
+  snapshot of the current frame.
+- **This phone**: my camera on/off (off by default; one-way until you
+  turn it on), my mic/talk on/off, my speaker on/off + volume, flip,
+  fullscreen, reconnect.
+
+Camera/mic permissions on the watching phone are only requested the
+first time you turn each on.
+
+## Keeping the camera alive
+
+- Keep the camera page in the foreground and the phone plugged in.
+  Android stops the camera if the page backgrounds or the screen sleeps;
+  the page holds a wake lock, and the **Dim screen** button (or the
+  automatic dim a minute after the first viewer connects) blacks the
+  screen out while the camera keeps running. Tap to wake.
+- Set Chrome's battery usage to Unrestricted on the camera phone, and
+  don't let a battery-saver mode kill it.
+- If the page reloads, it rejoins the same room automatically (same QR).
+
+## Privacy / security
+
+The room ID is a random 128-bit value generated on the camera phone and
+stored only there. The watch link is effectively the password: anyone
+with it can watch, listen, and talk. Don't share it; use **Reset room
+ID** on the camera phone to kill a leaked link (new QR, old link dead).
+
+## Limits
+
+- STUN only, no TURN. Most home-Wi-Fi ↔ cellular pairings connect; if
+  both networks use symmetric NAT, the connection will fail. The fix if
+  that ever bites is adding a TURN server to `PEER_OPTS` in `index.html`.
+- Signaling depends on PeerJS's free public broker being up. Media never
+  passes through it.
+- 720p/24fps cap to keep the old phone cool. No recording, no motion
+  detection — live view, talkback, snapshot only.

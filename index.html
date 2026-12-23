@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0a09">
+<title>Quick Camera</title>
+<style>
+  :root{
+    --bg:#0b0a09; --panel:#171412; --panel2:#1f1a16; --line:#332b24;
+    --text:#f5efe6; --muted:#b9afa3; --faint:#82796f;
+    --accent:#e8b34b; --on:#7fc98f; --off:#4a4239; --danger:#e0654f;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  html,body{margin:0; padding:0; background:var(--bg); color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  button{font:inherit; color:var(--text); background:var(--panel2);
+    border:1px solid var(--line); border-radius:12px; padding:14px 12px;
+    cursor:pointer; min-height:52px}
+  button:active{transform:translateY(1px)}
+  button:disabled{opacity:.38; cursor:default}
+  button.primary{background:var(--accent); color:#191204; border-color:var(--accent);
+    font-weight:700; font-size:1.1rem; width:100%}
+  button.toggle{position:relative; text-align:left; padding-left:34px}
+  button.toggle::before{content:""; position:absolute; left:12px; top:50%;
+    transform:translateY(-50%); width:12px; height:12px; border-radius:50%;
+    background:var(--off)}
+  button.toggle.on::before{background:var(--on)}
+  button.toggle.on{border-color:#3d5a43}
+  input[type=text]{width:100%; font:inherit; color:var(--text);
+    background:var(--panel); border:1px solid var(--line); border-radius:12px;
+    padding:14px 12px; min-height:52px}
+  input[type=range]{width:100%; accent-color:var(--accent); height:36px}
+  .wrap{max-width:640px; margin:0 auto; padding:16px 14px 40px}
+  h1{font-size:1.5rem; margin:8px 0 4px}
+  h2{font-size:.82rem; letter-spacing:.12em; text-transform:uppercase;
+    color:var(--muted); margin:22px 0 8px}
+  p{color:var(--muted); line-height:1.45}
+  .status{color:var(--muted); font-size:.92rem; min-height:1.3em; margin:8px 0}
+  .status b{color:var(--text)}
+  .grid{display:grid; grid-template-columns:1fr 1fr; gap:10px}
+  .grid .wide{grid-column:1/-1}
+  .vol{display:flex; align-items:center; gap:10px; padding:2px 2px 0}
+  .vol label{color:var(--muted); font-size:.9rem; white-space:nowrap}
+  .hidden{display:none !important}
+  video.preview{width:100%; aspect-ratio:16/9; object-fit:cover;
+    background:#000; border-radius:14px; border:1px solid var(--line)}
+  .qrrow{display:flex; gap:14px; align-items:center; margin-top:14px}
+  #qr{background:#fff; padding:8px; border-radius:12px; width:168px; height:168px;
+    flex:0 0 auto}
+  #qr img,#qr canvas,#qr table{width:100% !important; height:100% !important}
+  .qrrow .side{flex:1; min-width:0}
+  .linkbox{word-break:break-all; font-size:.78rem; color:var(--faint);
+    background:var(--panel); border:1px solid var(--line); border-radius:10px;
+    padding:8px; margin:8px 0}
+  .stack{display:grid; gap:10px; margin-top:14px}
+  .note{font-size:.85rem; color:var(--faint)}
+  /* viewer */
+  #watchView{position:fixed; inset:0; display:flex; flex-direction:column;
+    background:#000}
+  #remoteWrap{position:relative; flex:1; min-height:0}
+  #remoteVideo{position:absolute; inset:0; width:100%; height:100%;
+    object-fit:contain; background:#000}
+  #selfVideo{position:absolute; right:12px; top:12px; width:104px;
+    aspect-ratio:3/4; object-fit:cover; border-radius:10px;
+    border:1px solid var(--line); background:#000}
+  #watchBar{padding:10px 14px 4px; background:var(--bg)}
+  #watchPanel{background:var(--bg); padding:0 14px calc(14px + env(safe-area-inset-bottom));
+    max-height:52vh; overflow-y:auto}
+  #watchPanel h2{margin-top:14px}
+  #unmuteBtn{position:absolute; left:50%; top:18px; transform:translateX(-50%);
+    background:var(--accent); color:#191204; font-weight:700; border:none;
+    border-radius:999px; padding:10px 18px; min-height:0}
+  /* camera remote-viewer tiles (talkback playback) */
+  #viewerTiles{display:flex; gap:8px; flex-wrap:wrap; margin-top:10px}
+  #viewerTiles video{width:96px; aspect-ratio:3/4; object-fit:cover;
+    border-radius:10px; border:1px solid var(--line); background:#000}
+  /* dim overlay */
+  #dim{position:fixed; inset:0; background:#000; z-index:50;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    gap:8px; color:#3a352f; text-align:center; padding:24px}
+  #dim .big{font-size:1.05rem; color:#575046}
+</style>
+</head>
+<body>
+
+<!-- ============ HOME ============ -->
+<section id="homeView" class="wrap hidden">
+  <h1>Quick Camera</h1>
+  <p>One phone is the camera, the other watches it. Pair them once by QR;
+     after that the watch link is a bookmark.</p>
+  <div class="stack">
+    <button id="goCamera" class="primary">This phone is the camera</button>
+  </div>
+  <h2>Watch a camera</h2>
+  <div class="stack">
+    <input id="watchInput" type="text" autocomplete="off" autocapitalize="none"
+           placeholder="Paste watch link or room ID">
+    <button id="goWatch">Watch</button>
+    <button id="resumeWatch" class="hidden">Resume last camera</button>
+  </div>
+  <p class="note">The watch link is the password: anyone who has it can watch
+     and talk. Keep it to yourself, and reset the room ID on the camera phone
+     if it ever leaks.</p>
+</section>
+
+<!-- ============ CAMERA ============ -->
+<section id="cameraView" class="wrap hidden">
+  <h1>Camera</h1>
+  <div id="camStart">
+    <p>Plug this phone in, point it at the dog, and start the camera.
+       Keep this page in the foreground — Android stops the camera if the
+       page backgrounds or the screen sleeps. The Dim button blacks the
+       screen out while keeping the camera live.</p>
+    <button id="startCamera" class="primary">Start camera</button>
+  </div>
+  <div id="camLive" class="hidden">
+    <video id="localVideo" class="preview" autoplay playsinline muted></video>
+    <div id="viewerTiles"></div>
+    <div class="status" id="camStatus" aria-live="polite"></div>
+    <div class="qrrow">
+      <div id="qr" aria-label="QR code for the watch link"></div>
+      <div class="side">
+        <div>Scan with the watching phone, once. Then bookmark the page it opens.</div>
+        <div class="linkbox" id="watchLink"></div>
+        <button id="copyLink">Copy watch link</button>
+      </div>
+    </div>
+    <h2>This camera</h2>
+    <div class="grid">
+      <button id="cVideo" class="toggle">Camera</button>
+      <button id="cMic" class="toggle">Mic</button>
+      <button id="cSpeaker" class="toggle">Speaker</button>
+      <button id="cTorch" class="toggle">Torch</button>
+      <button id="cFlip">Flip camera</button>
+      <button id="cDim">Dim screen</button>
+      <div class="vol wide">
+        <label for="cVolume">Speaker vol</label>
+        <input id="cVolume" type="range" min="0" max="1" step="0.05" value="1">
+      </div>
+    </div>
+    <h2>Room</h2>
+    <div class="grid">
+      <button id="cReset" class="wide">Reset room ID (new QR, old link dies)</button>
+    </div>
+    <p class="note">Every control here can also be driven from the watching
+       phone. Speaker controls the talkback voice coming out of this phone.</p>
+  </div>
+</section>
+
+<!-- ============ WATCH ============ -->
+<section id="watchView" class="hidden">
+  <div id="watchBar">
+    <div class="status" id="watchStatus" aria-live="polite">Not connected.</div>
+    <button id="startWatch" class="primary">Watch</button>
+  </div>
+  <div id="remoteWrap">
+    <video id="remoteVideo" autoplay playsinline></video>
+    <video id="selfVideo" autoplay playsinline muted class="hidden"></video>
+    <button id="unmuteBtn" class="hidden">Tap for sound</button>
+  </div>
+  <div id="watchPanel" class="hidden">
+    <h2>Dog cam</h2>
+    <div class="grid">
+      <button id="rVideo" class="toggle" disabled>Camera</button>
+      <button id="rMic" class="toggle" disabled>Mic</button>
+      <button id="rSpeaker" class="toggle" disabled>Speaker</button>
+      <button id="rTorch" class="toggle" disabled>Torch</button>
+      <button id="rFlip" disabled>Flip camera</button>
+      <button id="rSnapshot">Snapshot</button>
+      <div class="vol wide">
+        <label for="rVolume">Speaker vol</label>
+        <input id="rVolume" type="range" min="0" max="1" step="0.05" value="1" disabled>
+      </div>
+    </div>
+    <h2>This phone</h2>
+    <div class="grid">
+      <button id="wCamera" class="toggle">My camera</button>
+      <button id="wMic" class="toggle">My mic (talk)</button>
+      <button id="wSpeaker" class="toggle">My speaker</button>
+      <button id="wFlip">Flip my camera</button>
+      <button id="wFullscreen">Fullscreen</button>
+      <button id="wReconnect">Reconnect</button>
+      <div class="vol wide">
+        <label for="wVolume">Speaker vol</label>
+        <input id="wVolume" type="range" min="0" max="1" step="0.05" value="1">
+      </div>
+    </div>
+    <p class="note">My camera and mic start off and only ask permission when
+       you first turn them on. "Dog cam → Speaker" is your voice coming out
+       of the camera phone.</p>
+  </div>
+</section>
+
+<div id="dim" class="hidden">
+  <div class="big">Camera live</div>
+  <div id="dimStatus"></div>
+  <div>tap to wake</div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+
+/* STUN only, per design: no TURN server. Works on most home/cellular NATs;
+   a symmetric-NAT pairing can fail to connect (see README). */
+const PEER_OPTS = {
+  config: { iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" }
+  ]}
+};
+
+function paintToggle(btn, on, label) {
+  btn.classList.toggle("on", !!on);
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  btn.textContent = label + ": " + (on ? "On" : "Off");
+}
+async function keepAwake() {
+  try {
+    if ("wakeLock" in navigator) await navigator.wakeLock.request("screen");
+  } catch (e) { /* low battery / not visible: non-fatal */ }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") keepAwake();
+});
+function videoConstraints(facing) {
+  return { facingMode: { ideal: facing },
+           width: { ideal: 1280 }, height: { ideal: 720 },
+           frameRate: { ideal: 24, max: 30 } };
+}
+async function getVideoTrack(facing) {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia(
+      { video: Object.assign(videoConstraints(facing),
+                             { facingMode: { exact: facing } }), audio: false });
+    return s.getVideoTracks()[0];
+  } catch (e) {
+    const s = await navigator.mediaDevices.getUserMedia(
+      { video: videoConstraints(facing), audio: false });
+    return s.getVideoTracks()[0];
+  }
+}
+function replaceSenderTrack(call, track) {
+  if (!call || !call.peerConnection) return;
+  const sender = call.peerConnection.getSenders()
+    .find(s => s.track && s.track.kind === track.kind);
+  if (sender) sender.replaceTrack(track).catch(() => {});
+}
+
+/* ================= routing ================= */
+const watchId = params.get("watch");
+if (params.has("cam")) initCamera();
+else if (watchId) initWatch(watchId);
+else initHome();
+
+function initHome() {
+  $("homeView").classList.remove("hidden");
+  $("goCamera").onclick = () => location.search = "?cam";
+  const go = () => {
+    let v = $("watchInput").value.trim();
+    const m = v.match(/[?&]watch=([^&\s]+)/);
+    if (m) v = decodeURIComponent(m[1]);
+    if (v) location.search = "?watch=" + encodeURIComponent(v);
+  };
+  $("goWatch").onclick = go;
+  $("watchInput").addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+  const last = localStorage.getItem("qc-last-watch");
+  if (last) {
+    $("resumeWatch").classList.remove("hidden");
+    $("resumeWatch").onclick =
+      () => location.search = "?watch=" + encodeURIComponent(last);
+  }
+}
+
+/* ================= camera ================= */
+function initCamera() {
+  $("cameraView").classList.remove("hidden");
+  let roomId = localStorage.getItem("qc-room");
+  if (!roomId) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    roomId = "qc-" + [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+    localStorage.setItem("qc-room", roomId);
+  }
+  const watchUrl = location.origin + location.pathname +
+                   "?watch=" + encodeURIComponent(roomId);
+
+  const state = { video: true, mic: true, speaker: true, volume: 1,
+                  facing: "environment", torch: false, torchAvailable: false };
+  let stream = null, peer = null, started = false, dimTimer = null;
+  const conns = new Map();   // peerId -> data connection
+  const calls = new Map();   // peerId -> media call
+  const tiles = new Map();   // peerId -> <video> playing that viewer's stream
+
+  const status = html => { $("camStatus").innerHTML = html;
+                           $("dimStatus").textContent = $("camStatus").textContent; };
+  function viewerCount() {
+    status("<b>" + (peer && !peer.disconnected ? "Online" : "Connecting…") +
+           "</b> · " + calls.size + (calls.size === 1 ? " viewer" : " viewers"));
+  }
+  function paint() {
+    paintToggle($("cVideo"), state.video, "Camera");
+    paintToggle($("cMic"), state.mic, "Mic");
+    paintToggle($("cSpeaker"), state.speaker, "Speaker");
+    paintToggle($("cTorch"), state.torch, "Torch");
+    $("cTorch").disabled = !state.torchAvailable;
+    if (document.activeElement !== $("cVolume")) $("cVolume").value = state.volume;
+  }
+  function broadcast() {
+    paint();
+    for (const c of conns.values())
+      if (c.open) c.send({ type: "state", state });
+  }
+  function applySpeaker() {
+    for (const v of tiles.values()) {
+      v.muted = !state.speaker;
+      v.volume = state.volume;
+      if (state.speaker) v.play().catch(() => {});
+    }
+  }
+
+  async function apply(cmd, value) {
+    if (!stream) return;
+    const vTrack = stream.getVideoTracks()[0];
+    const aTrack = stream.getAudioTracks()[0];
+    try {
+      if (cmd === "video") { state.video = !!value; if (vTrack) vTrack.enabled = state.video; }
+      else if (cmd === "mic") { state.mic = !!value; if (aTrack) aTrack.enabled = state.mic; }
+      else if (cmd === "speaker") { state.speaker = !!value; applySpeaker(); }
+      else if (cmd === "volume") { state.volume = Math.min(1, Math.max(0, +value || 0)); applySpeaker(); }
+      else if (cmd === "torch") {
+        if (vTrack && state.torchAvailable) {
+          await vTrack.applyConstraints({ advanced: [{ torch: !!value }] });
+          state.torch = !!value;
+        }
+      }
+      else if (cmd === "flip") {
+        const next = state.facing === "environment" ? "user" : "environment";
+        const track = await getVideoTrack(next);
+        track.enabled = state.video;
+        if (vTrack) { stream.removeTrack(vTrack); vTrack.stop(); }
+        stream.addTrack(track);
+        $("localVideo").srcObject = stream;
+        for (const call of calls.values()) replaceSenderTrack(call, track);
+        state.facing = next;
+        state.torch = false;
+        state.torchAvailable = !!(track.getCapabilities &&
+                                  track.getCapabilities().torch);
+      }
+    } catch (e) { status("Control failed: " + e.message); }
+    broadcast();
+  }
+
+  async function start() {
+    if (started) return;
+    started = true;
+    $("startCamera").disabled = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints(state.facing),
+        audio: { echoCancellation: true, noiseSuppression: true,
+                 autoGainControl: true }
+      });
+    } catch (e) {
+      started = false;
+      $("startCamera").disabled = false;
+      status("Camera/mic permission failed: " + e.message);
+      return;
+    }
+    const vTrack = stream.getVideoTracks()[0];
+    state.torchAvailable = !!(vTrack.getCapabilities &&
+                              vTrack.getCapabilities().torch);
+    $("localVideo").srcObject = stream;
+    $("camStart").classList.add("hidden");
+    $("camLive").classList.remove("hidden");
+    $("watchLink").textContent = watchUrl;
+    new QRCode($("qr"), { text: watchUrl, width: 152, height: 152,
+                          correctLevel: QRCode.CorrectLevel.M });
+    keepAwake();
+    paint();
+
+    peer = new Peer(roomId, PEER_OPTS);
+    peer.on("open", viewerCount);
+    peer.on("disconnected", () => { viewerCount(); peer.reconnect(); });
+    peer.on("error", err => {
+      if (err.type === "unavailable-id")
+        status("<b>Room already open</b> — another tab/device is running " +
+               "this camera. Close it, or reset the room ID here.");
+      else if (err.type !== "peer-unavailable")
+        status("Connection error: " + err.type + " (retrying automatically)");
+    });
+    peer.on("connection", conn => {
+      conns.set(conn.peer, conn);
+      conn.on("open", () => conn.send({ type: "state", state }));
+      conn.on("data", msg => {
+        if (!msg) return;
+        if (msg.type === "cmd") apply(msg.cmd, msg.value);
+        else if (msg.type === "getState") conn.send({ type: "state", state });
+        else if (msg.type === "viewerState") {
+          const tile = tiles.get(conn.peer);
+          if (tile) tile.style.display = msg.video ? "" : "none";
+        }
+      });
+      const drop = () => { conns.delete(conn.peer); };
+      conn.on("close", drop); conn.on("error", drop);
+    });
+    peer.on("call", call => {
+      call.answer(stream);
+      calls.set(call.peer, call);
+      call.on("stream", remote => {
+        let tile = tiles.get(call.peer);
+        if (!tile) {
+          tile = document.createElement("video");
+          tile.autoplay = true; tile.playsInline = true;
+          tile.style.display = "none";   // shown only if viewer camera on
+          $("viewerTiles").appendChild(tile);
+          tiles.set(call.peer, tile);
+        }
+        tile.srcObject = remote;
+        applySpeaker();
+      });
+      const drop = () => {
+        calls.delete(call.peer);
+        const tile = tiles.get(call.peer);
+        if (tile) { tile.remove(); tiles.delete(call.peer); }
+        viewerCount();
+      };
+      call.on("close", drop); call.on("error", drop);
+      viewerCount();
+      // First viewer: black the screen out after a minute (tap wakes it).
+      if (!dimTimer) dimTimer = setTimeout(() => $("dim").classList.remove("hidden"), 60000);
+    });
+    viewerCount();
+  }
+
+  $("startCamera").onclick = start;
+  $("cVideo").onclick = () => apply("video", !state.video);
+  $("cMic").onclick = () => apply("mic", !state.mic);
+  $("cSpeaker").onclick = () => apply("speaker", !state.speaker);
+  $("cTorch").onclick = () => apply("torch", !state.torch);
+  $("cFlip").onclick = () => apply("flip");
+  $("cVolume").oninput = e => apply("volume", e.target.value);
+  $("cDim").onclick = () => $("dim").classList.remove("hidden");
+  $("dim").onclick = () => $("dim").classList.add("hidden");
+  $("copyLink").onclick = async () => {
+    try { await navigator.clipboard.writeText(watchUrl);
+          $("copyLink").textContent = "Copied"; }
+    catch (e) { prompt("Watch link:", watchUrl); }
+    setTimeout(() => $("copyLink").textContent = "Copy watch link", 2000);
+  };
+  $("cReset").onclick = () => {
+    if (confirm("Reset the room ID? The current QR and watch link stop working."))
+      { localStorage.removeItem("qc-room"); location.reload(); }
+  };
+
+  // Plugged-in phone rebooted / page reloaded: if permission is already
+  // granted, come back up without a tap.
+  (async () => {
+    try {
+      const cam = await navigator.permissions.query({ name: "camera" });
+      const mic = await navigator.permissions.query({ name: "microphone" });
+      if (cam.state === "granted" && mic.state === "granted") start();
+    } catch (e) { /* permissions API unavailable: wait for the tap */ }
+  })();
+}
+
+/* ================= watch ================= */
+function initWatch(targetId) {
+  $("watchView").classList.remove("hidden");
+  localStorage.setItem("qc-last-watch", targetId);
+  const remote = { video: true, mic: true, speaker: true, volume: 1,
+                   torch: false, torchAvailable: false };
+  const mine = { camera: false, mic: false, speaker: true, volume: 1,
+                 facing: "user" };
+  let peer = null, conn = null, call = null, started = false;
+  let outbound = null, blackTrack = null, silentTrack = null;
+  let myVideoTrack = null, myMicTrack = null;
+  let redialTimer = null, backoff = 2000, generation = 0;
+
+  const status = html => { $("watchStatus").innerHTML = html; };
+  function paintRemote() {
+    paintToggle($("rVideo"), remote.video, "Camera");
+    paintToggle($("rMic"), remote.mic, "Mic");
+    paintToggle($("rSpeaker"), remote.speaker, "Speaker");
+    paintToggle($("rTorch"), remote.torch, "Torch");
+    $("rTorch").disabled = !remote.torchAvailable || !conn || !conn.open;
+    if (document.activeElement !== $("rVolume")) $("rVolume").value = remote.volume;
+  }
+  function paintMine() {
+    paintToggle($("wCamera"), mine.camera, "My camera");
+    paintToggle($("wMic"), mine.mic, "My mic (talk)");
+    paintToggle($("wSpeaker"), mine.speaker, "My speaker");
+  }
+  function setRemoteEnabled(on) {
+    for (const id of ["rVideo","rMic","rSpeaker","rFlip","rVolume"])
+      $(id).disabled = !on;
+    if (!on) $("rTorch").disabled = true; else paintRemote();
+  }
+  function sendCmd(cmd, value) {
+    if (conn && conn.open) conn.send({ type: "cmd", cmd, value });
+    else status("Not connected to the camera yet.");
+  }
+  function sendMyState() {
+    if (conn && conn.open)
+      conn.send({ type: "viewerState", video: mine.camera, mic: mine.mic });
+  }
+  function applyMySpeaker() {
+    const v = $("remoteVideo");
+    v.muted = !mine.speaker;
+    v.volume = mine.volume;
+    if (mine.speaker) v.play().catch(() => $("unmuteBtn").classList.remove("hidden"));
+  }
+
+  function makeOutbound() {
+    // Placeholder tracks so the call always has audio+video senders;
+    // turning my camera/mic on swaps the real track in via replaceTrack,
+    // no renegotiation. Permissions are only asked on first enable.
+    const canvas = document.createElement("canvas");
+    canvas.width = 320; canvas.height = 180;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 320, 180);
+    blackTrack = canvas.captureStream(5).getVideoTracks()[0];
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    ac.resume().catch(() => {});
+    const dest = ac.createMediaStreamDestination();
+    const osc = ac.createOscillator();
+    const gain = ac.createGain(); gain.gain.value = 0;
+    osc.connect(gain); gain.connect(dest); osc.start();
+    silentTrack = dest.stream.getAudioTracks()[0];
+    outbound = new MediaStream([blackTrack, silentTrack]);
+  }
+  function swapOutbound(track) {
+    const old = outbound.getTracks().find(t => t.kind === track.kind);
+    if (old) outbound.removeTrack(old);
+    outbound.addTrack(track);
+    replaceSenderTrack(call, track);
+  }
+
+  function scheduleRedial() {
+    if (!started || redialTimer) return;
+    status("Connection lost — reconnecting in " +
+           Math.round(backoff / 1000) + "s…");
+    redialTimer = setTimeout(() => {
+      redialTimer = null;
+      backoff = Math.min(backoff * 2, 15000);
+      dial();
+    }, backoff);
+  }
+  function teardown() {
+    generation++;
+    if (conn) { try { conn.close(); } catch (e) {} conn = null; }
+    if (call) { try { call.close(); } catch (e) {} call = null; }
+    setRemoteEnabled(false);
+  }
+  function dial() {
+    if (!peer || peer.destroyed) return;
+    teardown();
+    const gen = generation;
+    status("Connecting to camera…");
+    conn = peer.connect(targetId, { reliable: true });
+    conn.on("open", () => {
+      if (gen !== generation) return;
+      setRemoteEnabled(true);
+      conn.send({ type: "getState" });
+      sendMyState();
+    });
+    conn.on("data", msg => {
+      if (gen !== generation || !msg) return;
+      if (msg.type === "state") { Object.assign(remote, msg.state); paintRemote(); }
+    });
+    const connDrop = () => { if (gen === generation) scheduleRedial(); };
+    conn.on("close", connDrop); conn.on("error", connDrop);
+
+    call = peer.call(targetId, outbound);
+    call.on("stream", stream => {
+      if (gen !== generation) return;
+      backoff = 2000;
+      const v = $("remoteVideo");
+      v.srcObject = stream;
+      applyMySpeaker();
+      const check = () => {
+        if (v.videoWidth)
+          status("<b>Live</b> · " + v.videoWidth + "×" + v.videoHeight);
+      };
+      v.onloadedmetadata = check; check();
+    });
+    const callDrop = () => { if (gen === generation) scheduleRedial(); };
+    call.on("close", callDrop); call.on("error", callDrop);
+    if (call.peerConnection) {
+      call.peerConnection.oniceconnectionstatechange = () => {
+        const s = call.peerConnection.iceConnectionState;
+        if (gen === generation && (s === "failed" || s === "disconnected"))
+          setTimeout(() => {
+            if (gen === generation &&
+                ["failed","disconnected"].includes(
+                  call.peerConnection.iceConnectionState))
+              scheduleRedial();
+          }, 3000);
+      };
+    }
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    $("startWatch").classList.add("hidden");
+    $("watchPanel").classList.remove("hidden");
+    makeOutbound();
+    keepAwake();
+    paintRemote(); paintMine(); applyMySpeaker();
+    peer = new Peer(PEER_OPTS);
+    peer.on("open", dial);
+    peer.on("disconnected", () => peer.reconnect());
+    peer.on("error", err => {
+      if (err.type === "peer-unavailable") {
+        status("Camera is offline (page closed, asleep, or no network). Retrying…");
+        scheduleRedial();
+      } else if (err.type !== "unavailable-id") {
+        status("Connection error: " + err.type);
+        scheduleRedial();
+      }
+    });
+  }
+  $("startWatch").onclick = start;
+  $("unmuteBtn").onclick = () => {
+    $("unmuteBtn").classList.add("hidden");
+    mine.speaker = true; paintMine(); applyMySpeaker();
+  };
+
+  /* remote (dog cam) controls */
+  $("rVideo").onclick = () => sendCmd("video", !remote.video);
+  $("rMic").onclick = () => sendCmd("mic", !remote.mic);
+  $("rSpeaker").onclick = () => sendCmd("speaker", !remote.speaker);
+  $("rTorch").onclick = () => sendCmd("torch", !remote.torch);
+  $("rFlip").onclick = () => sendCmd("flip");
+  $("rVolume").oninput = e => sendCmd("volume", e.target.value);
+  $("rSnapshot").onclick = () => {
+    const v = $("remoteVideo");
+    if (!v.videoWidth) return;
+    const c = document.createElement("canvas");
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext("2d").drawImage(v, 0, 0);
+    const a = document.createElement("a");
+    a.href = c.toDataURL("image/png");
+    a.download = "quick-camera-" +
+      new Date().toISOString().replace(/[:.]/g, "-") + ".png";
+    a.click();
+  };
+
+  /* this phone's controls */
+  $("wCamera").onclick = async () => {
+    try {
+      if (!mine.camera) {
+        myVideoTrack = await getVideoTrack(mine.facing);
+        swapOutbound(myVideoTrack);
+        $("selfVideo").srcObject = new MediaStream([myVideoTrack]);
+        $("selfVideo").classList.remove("hidden");
+        mine.camera = true;
+      } else {
+        swapOutbound(blackTrack);
+        if (myVideoTrack) { myVideoTrack.stop(); myVideoTrack = null; }
+        $("selfVideo").classList.add("hidden");
+        mine.camera = false;
+      }
+    } catch (e) { status("My camera failed: " + e.message); }
+    paintMine(); sendMyState();
+  };
+  $("wFlip").onclick = async () => {
+    mine.facing = mine.facing === "user" ? "environment" : "user";
+    if (!mine.camera) return;
+    try {
+      const track = await getVideoTrack(mine.facing);
+      swapOutbound(track);
+      if (myVideoTrack) myVideoTrack.stop();
+      myVideoTrack = track;
+      $("selfVideo").srcObject = new MediaStream([track]);
+    } catch (e) { status("Flip failed: " + e.message); }
+  };
+  $("wMic").onclick = async () => {
+    try {
+      if (!myMicTrack) {
+        const s = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true,
+                   autoGainControl: true }, video: false });
+        myMicTrack = s.getAudioTracks()[0];
+        swapOutbound(myMicTrack);
+      }
+      mine.mic = !mine.mic;
+      myMicTrack.enabled = mine.mic;
+    } catch (e) { status("My mic failed: " + e.message); }
+    paintMine(); sendMyState();
+  };
+  $("wSpeaker").onclick = () => {
+    mine.speaker = !mine.speaker; paintMine(); applyMySpeaker();
+  };
+  $("wVolume").oninput = e => { mine.volume = +e.target.value; applyMySpeaker(); };
+  $("wFullscreen").onclick = () => {
+    const el = $("remoteWrap");
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+  };
+  $("wReconnect").onclick = () => { backoff = 2000; dial(); };
+}
+</script>
+</body>
+</html>
