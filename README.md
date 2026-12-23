@@ -73,10 +73,19 @@ when the matching mode is set to manual.
 
 ## Privacy / security
 
-The room ID is a random 128-bit value generated on the camera phone and
-stored only there. The watch link is effectively the password: anyone
-with it can watch, listen, and talk. Don't share it; use **Reset room
-ID** on the camera phone to kill a leaked link (new QR, old link dead).
+Address and secret are separate. The room ID (random 128-bit, generated
+on the camera phone) is just the PeerJS address: the broker sees it, it
+sits in the URL query string, and peer listing is off by default on the
+PeerJS cloud — but none of that matters, because knowing it grants
+nothing. The watch link also carries a separate 128-bit key in the URL
+fragment (never sent to the hosting server). Before answering a call or
+accepting any command, the camera sends a random nonce and requires an
+HMAC-SHA256 proof of the key; the key itself never crosses the wire.
+Anyone with the full link can still watch, listen, and talk — don't
+share it; use **Reset room ID** on the camera phone to rotate both ID
+and key (new QR, old link dead). Media and data are DTLS/SRTP-encrypted
+peer-to-peer; the broker sees signaling metadata (peer IDs, IPs), not
+content.
 
 ## Limits
 

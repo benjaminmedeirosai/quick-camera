@@ -110,9 +110,11 @@
     <button id="goWatch">Watch</button>
     <button id="resumeWatch" class="hidden">Resume last camera</button>
   </div>
-  <p class="note">The watch link is the password: anyone who has it can watch
-     and talk. Keep it to yourself, and reset the room ID on the camera phone
-     if it ever leaks.</p>
+  <p class="note">The room ID is just the address; the key in the link
+     (after the #) is the password, proven by challenge-response before
+     the camera answers. Anyone with the full link can watch and talk —
+     keep it to yourself, and reset the room on the camera phone if it
+     ever leaks.</p>
 </section>
 
 <!-- ============ CAMERA ============ -->
@@ -242,6 +244,20 @@ const PEER_OPTS = {
   ]}
 };
 
+function randomHex(n) {
+  return [...crypto.getRandomValues(new Uint8Array(n))]
+    .map(b => b.toString(16).padStart(2, "0")).join("");
+}
+async function hmacHex(keyHex, msg) {
+  const keyBytes = new Uint8Array(
+    keyHex.match(/../g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+    "raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign(
+    "HMAC", key, new TextEncoder().encode(msg));
+  return [...new Uint8Array(sig)]
+    .map(b => b.toString(16).padStart(2, "0")).join("");
+}
 function paintToggle(btn, on, label) {
   btn.classList.toggle("on", !!on);
   btn.setAttribute("aria-pressed", on ? "true" : "false");
@@ -470,8 +486,9 @@ function renderSettings(el, descriptors, onSet) {
 
 /* ================= routing ================= */
 const watchId = params.get("watch");
+const watchKey = new URLSearchParams(location.hash.slice(1)).get("k");
 if (params.has("cam")) initCamera();
-else if (watchId) initWatch(watchId);
+else if (watchId) initWatch(watchId, watchKey);
 else initHome();
 
 function initHome() {
@@ -479,17 +496,22 @@ function initHome() {
   $("goCamera").onclick = () => location.search = "?cam";
   const go = () => {
     let v = $("watchInput").value.trim();
-    const m = v.match(/[?&]watch=([^&\s]+)/);
+    const m = v.match(/[?&]watch=([^&#\s]+)/);
+    const k = v.match(/[#&]k=([^&\s]+)/);
     if (m) v = decodeURIComponent(m[1]);
-    if (v) location.search = "?watch=" + encodeURIComponent(v);
+    if (v) location.href = location.pathname + "?watch=" +
+      encodeURIComponent(v) + (k ? "#k=" + encodeURIComponent(k[1]) : "");
   };
   $("goWatch").onclick = go;
   $("watchInput").addEventListener("keydown", e => { if (e.key === "Enter") go(); });
   const last = localStorage.getItem("qc-last-watch");
   if (last) {
     $("resumeWatch").classList.remove("hidden");
-    $("resumeWatch").onclick =
-      () => location.search = "?watch=" + encodeURIComponent(last);
+    $("resumeWatch").onclick = () => {
+      const k = localStorage.getItem("qc-last-key");
+      location.href = location.pathname + "?watch=" + encodeURIComponent(last) +
+        (k ? "#k=" + encodeURIComponent(k) : "");
+    };
   }
 }
 
@@ -498,12 +520,22 @@ function initCamera() {
   $("cameraView").classList.remove("hidden");
   let roomId = localStorage.getItem("qc-room");
   if (!roomId) {
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    roomId = "qc-" + [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+    roomId = "qc-" + randomHex(16);
     localStorage.setItem("qc-room", roomId);
   }
+  /* The room ID is only the address: it is visible to the PeerJS broker
+     and sits in the URL query. The key is the actual secret — it rides
+     in the URL fragment (never sent to the hosting server), and a viewer
+     must prove possession via HMAC challenge-response before the camera
+     answers its call or accepts commands. Knowing/scanning the room ID
+     alone gets you nothing. */
+  let roomKey = localStorage.getItem("qc-key");
+  if (!roomKey) {
+    roomKey = randomHex(16);
+    localStorage.setItem("qc-key", roomKey);
+  }
   const watchUrl = location.origin + location.pathname +
-                   "?watch=" + encodeURIComponent(roomId);
+                   "?watch=" + encodeURIComponent(roomId) + "#k=" + roomKey;
 
   const state = { video: true, mic: true, speaker: true, volume: 1,
                   facing: "environment", torch: false, torchAvailable: false,
@@ -512,6 +544,8 @@ function initCamera() {
   let stream = null, peer = null, started = false, dimTimer = null;
   const conns = new Map();   // peerId -> data connection
   const calls = new Map();   // peerId -> media call
+  const authed = new Set();  // peerIds that proved the key
+  const pendingCalls = new Map();  // peerId -> call held until auth
   const tiles = new Map();   // peerId -> <video> playing that viewer's stream
 
   const status = html => { $("camStatus").innerHTML = html;
@@ -552,7 +586,7 @@ function initCamera() {
     for (const call of calls.values())
       applyEncoding(call, state.zoom, state.baseRes, state.efficientZoom);
     for (const c of conns.values())
-      if (c.open) c.send({ type: "state", state });
+      if (c.open && authed.has(c.peer)) c.send({ type: "state", state });
   }
   function applySpeaker() {
     for (const v of tiles.values()) {
@@ -657,23 +691,7 @@ function initCamera() {
       else if (err.type !== "peer-unavailable")
         status("Connection error: " + err.type + " (retrying automatically)");
     });
-    peer.on("connection", conn => {
-      conns.set(conn.peer, conn);
-      conn.on("open", () => conn.send({ type: "state", state: snapshotState() }));
-      conn.on("data", msg => {
-        if (!msg) return;
-        if (msg.type === "cmd") apply(msg.cmd, msg.value);
-        else if (msg.type === "getState")
-          conn.send({ type: "state", state: snapshotState() });
-        else if (msg.type === "viewerState") {
-          const tile = tiles.get(conn.peer);
-          if (tile) tile.style.display = msg.video ? "" : "none";
-        }
-      });
-      const drop = () => { conns.delete(conn.peer); };
-      conn.on("close", drop); conn.on("error", drop);
-    });
-    peer.on("call", call => {
+    function answerCall(call) {
       call.answer(stream);
       calls.set(call.peer, call);
       call.on("stream", remote => {
@@ -699,6 +717,53 @@ function initCamera() {
       applyEncoding(call, state.zoom, state.baseRes, state.efficientZoom);
       // First viewer: black the screen out after a minute (tap wakes it).
       if (!dimTimer) dimTimer = setTimeout(() => $("dim").classList.remove("hidden"), 60000);
+    }
+    peer.on("connection", conn => {
+      conns.set(conn.peer, conn);
+      const nonce = randomHex(16);
+      conn.on("open", () =>
+        conn.send({ type: "auth-challenge", nonce }));
+      conn.on("data", async msg => {
+        if (!msg) return;
+        if (msg.type === "auth") {
+          const expected = await hmacHex(roomKey, nonce);
+          if (msg.proof === expected) {
+            authed.add(conn.peer);
+            conn.send({ type: "state", state: snapshotState() });
+            const held = pendingCalls.get(conn.peer);
+            if (held) { pendingCalls.delete(conn.peer); answerCall(held); }
+          } else {
+            conn.send({ type: "auth-failed" });
+            const held = pendingCalls.get(conn.peer);
+            if (held) { pendingCalls.delete(conn.peer); held.close(); }
+            setTimeout(() => conn.close(), 250);
+          }
+          return;
+        }
+        if (!authed.has(conn.peer)) return;   // no key, no service
+        if (msg.type === "cmd") apply(msg.cmd, msg.value);
+        else if (msg.type === "getState")
+          conn.send({ type: "state", state: snapshotState() });
+        else if (msg.type === "viewerState") {
+          const tile = tiles.get(conn.peer);
+          if (tile) tile.style.display = msg.video ? "" : "none";
+        }
+      });
+      const drop = () => { conns.delete(conn.peer); authed.delete(conn.peer); };
+      conn.on("close", drop); conn.on("error", drop);
+    });
+    peer.on("call", call => {
+      if (authed.has(call.peer)) { answerCall(call); return; }
+      // Hold unanswered until the data connection proves the key.
+      const old = pendingCalls.get(call.peer);
+      if (old) old.close();
+      pendingCalls.set(call.peer, call);
+      setTimeout(() => {
+        if (pendingCalls.get(call.peer) === call) {
+          pendingCalls.delete(call.peer);
+          call.close();
+        }
+      }, 10000);
     });
     viewerCount();
   }
@@ -721,7 +786,8 @@ function initCamera() {
   };
   $("cReset").onclick = () => {
     if (confirm("Reset the room ID? The current QR and watch link stop working."))
-      { localStorage.removeItem("qc-room"); location.reload(); }
+      { localStorage.removeItem("qc-room");
+        localStorage.removeItem("qc-key"); location.reload(); }
   };
 
   // Plugged-in phone rebooted / page reloaded: if permission is already
@@ -736,9 +802,10 @@ function initCamera() {
 }
 
 /* ================= watch ================= */
-function initWatch(targetId) {
+function initWatch(targetId, key) {
   $("watchView").classList.remove("hidden");
   localStorage.setItem("qc-last-watch", targetId);
+  if (key) localStorage.setItem("qc-last-key", key);
   const remote = { video: true, mic: true, speaker: true, volume: 1,
                    torch: false, torchAvailable: false,
                    settings: [], info: "", efficientZoom: true };
@@ -747,7 +814,7 @@ function initWatch(targetId) {
   let peer = null, conn = null, call = null, started = false;
   let outbound = null, blackTrack = null, silentTrack = null;
   let myVideoTrack = null, myMicTrack = null, myDevices = [];
-  let redialTimer = null, backoff = 2000, generation = 0;
+  let redialTimer = null, backoff = 2000, generation = 0, authFailed = false;
 
   /* Rolling capture buffer: the remote stream is re-encoded locally with
      MediaRecorder in 200ms chunks; the header chunk is pinned and the
@@ -952,7 +1019,7 @@ function initWatch(targetId) {
   }
 
   function scheduleRedial() {
-    if (!started || redialTimer) return;
+    if (!started || redialTimer || authFailed) return;
     status("Connection lost — reconnecting in " +
            Math.round(backoff / 1000) + "s…");
     redialTimer = setTimeout(() => {
@@ -976,13 +1043,22 @@ function initWatch(targetId) {
     conn = peer.connect(targetId, { reliable: true });
     conn.on("open", () => {
       if (gen !== generation) return;
-      setRemoteEnabled(true);
-      conn.send({ type: "getState" });
-      sendMyState();
+      status("Connected — proving key…");
     });
-    conn.on("data", msg => {
+    conn.on("data", async msg => {
       if (gen !== generation || !msg) return;
-      if (msg.type === "state") { Object.assign(remote, msg.state); paintRemote(); }
+      if (msg.type === "auth-challenge") {
+        if (key) conn.send({ type: "auth",
+                             proof: await hmacHex(key, msg.nonce) });
+      } else if (msg.type === "auth-failed") {
+        authFailed = true;
+        status("<b>Key rejected.</b> This link's key doesn't match the " +
+               "camera — rescan the QR on the camera phone.");
+      } else if (msg.type === "state") {
+        Object.assign(remote, msg.state); paintRemote();
+        setRemoteEnabled(true);
+        sendMyState();
+      }
     });
     const connDrop = () => { if (gen === generation) scheduleRedial(); };
     conn.on("close", connDrop); conn.on("error", connDrop);
@@ -1019,6 +1095,11 @@ function initWatch(targetId) {
 
   function start() {
     if (started) return;
+    if (!key) {
+      status("<b>This link has no key.</b> Scan the QR on the camera " +
+             "phone — the key is in the QR link, not the room ID alone.");
+      return;
+    }
     started = true;
     $("startWatch").classList.add("hidden");
     $("watchPanel").classList.remove("hidden");
