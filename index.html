@@ -66,6 +66,11 @@
     padding:10px; min-height:44px}
   .setrow button.toggle{min-height:44px; padding:8px 10px 8px 32px}
   .info{color:var(--faint); font-size:.85rem; margin-top:8px}
+  .log{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.72rem;
+    line-height:1.5; color:var(--muted); background:var(--panel);
+    border:1px solid var(--line); border-radius:12px; padding:10px;
+    max-height:260px; overflow-y:auto; white-space:pre-wrap;
+    word-break:break-word; margin-top:8px}
   /* viewer */
   #watchView{position:fixed; inset:0; display:flex; flex-direction:column;
     background:#000}
@@ -173,6 +178,13 @@
     <div class="grid">
       <button id="cReset" class="wide">Reset room (new QR, paired devices removed)</button>
     </div>
+    <h2>Debug log</h2>
+    <div class="status" id="cPulse">Pulse: no viewer connected.</div>
+    <div class="grid">
+      <button id="cCopyLog">Copy log</button>
+      <button id="cClearLog">Clear log</button>
+    </div>
+    <div class="log" id="cLog"></div>
     <p class="note">Every control here can also be driven from the watching
        phone. Speaker controls the talkback voice coming out of this phone.</p>
   </div>
@@ -233,6 +245,13 @@
     <p class="note">My camera and mic start off and only ask permission when
        you first turn them on. "Dog cam → Speaker" is your voice coming out
        of the camera phone.</p>
+    <h2>Debug log</h2>
+    <div class="status" id="wPulse">Pulse: not connected.</div>
+    <div class="grid">
+      <button id="wCopyLog">Copy log</button>
+      <button id="wClearLog">Clear log</button>
+    </div>
+    <div class="log" id="wLog"></div>
   </div>
 </section>
 
@@ -340,10 +359,65 @@ function paintToggle(btn, on, label) {
   btn.setAttribute("aria-pressed", on ? "true" : "false");
   btn.textContent = label + ": " + (on ? "On" : "Off");
 }
+let wakeLogFn = null;
 async function keepAwake() {
   try {
-    if ("wakeLock" in navigator) await navigator.wakeLock.request("screen");
-  } catch (e) { /* low battery / not visible: non-fatal */ }
+    if ("wakeLock" in navigator) {
+      const lock = await navigator.wakeLock.request("screen");
+      lock.addEventListener("release", () => {
+        if (wakeLogFn) wakeLogFn("wake lock released");
+      });
+    }
+  } catch (e) {
+    if (wakeLogFn) wakeLogFn("wake lock failed: " + e.message);
+  }
+}
+
+/* ---- persistent debug log + pulse ----
+   Entries survive reloads (localStorage ring, 400) so a camera page
+   that Android froze, reloaded, or killed still leaves a timeline.
+   A 5s ping/pong over the data channel proves the path end-to-end;
+   gaps in the local timer itself reveal page suspension/throttling. */
+function makeLogger(role, elId) {
+  let entries = [];
+  try { entries = JSON.parse(localStorage.getItem("qc-log") || "[]"); }
+  catch (e) { entries = []; }
+  const fmt = t => new Date(t).toLocaleTimeString([], { hour12: false });
+  function render() {
+    const el = $(elId);
+    if (!el) return;
+    el.textContent = entries.slice(-80)
+      .map(e => fmt(e.t) + " " + e.msg).join("\n");
+    el.scrollTop = el.scrollHeight;
+  }
+  function log(msg) {
+    entries.push({ t: Date.now(), msg: role + " " + msg });
+    if (entries.length > 400) entries = entries.slice(-400);
+    try { localStorage.setItem("qc-log", JSON.stringify(entries)); }
+    catch (e) { /* storage full/blocked: keep in-memory */ }
+    render();
+  }
+  log("page loaded (" + document.visibilityState + ")");
+  render();
+  document.addEventListener("visibilitychange", () =>
+    log("visibility -> " + document.visibilityState));
+  window.addEventListener("online", () => log("network online"));
+  window.addEventListener("offline", () => log("network OFFLINE"));
+  window.addEventListener("pagehide", () => log("pagehide (leaving/locking)"));
+  wakeLogFn = log;
+  return {
+    log, render,
+    copy: async btn => {
+      const text = "Quick Camera log (" + role + ") " +
+        new Date().toISOString() + "\n" + navigator.userAgent + "\n" +
+        entries.map(e => new Date(e.t).toISOString() + " " + e.msg).join("\n");
+      try { await navigator.clipboard.writeText(text);
+            btn.textContent = "Copied"; }
+      catch (e) { prompt("Log:", text); }
+      setTimeout(() => btn.textContent = "Copy log", 2000);
+    },
+    clear: () => { entries = []; localStorage.removeItem("qc-log"); render(); }
+  };
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") keepAwake();
@@ -624,6 +698,10 @@ function initCamera() {
   const authed = new Set();  // peerIds that proved the key
   const pendingCalls = new Map();  // peerId -> call held until auth
   const connViewer = new Map();    // peerId -> paired viewerId
+  const dbg = makeLogger("CAM", "cLog");
+  const lastPong = new Map();      // peerId -> timestamp
+  const rtt = new Map();           // peerId -> ms
+  const pulseStale = new Set();
   const tiles = new Map();   // peerId -> <video> playing that viewer's stream
 
   const status = html => { $("camStatus").innerHTML = html;
@@ -735,6 +813,7 @@ function initCamera() {
     pendingPair = null;
     $("pairPending").classList.add("hidden");
     if (!approved) {
+      dbg.log("pairing DENIED for " + viewerId.slice(0, 8));
       conn.send({ type: "auth-failed", reason: "denied" });
       const held = pendingCalls.get(conn.peer);
       if (held) { pendingCalls.delete(conn.peer); held.close(); }
@@ -746,6 +825,7 @@ function initCamera() {
     else paired.push({ viewerId, jwk, name: name || "Viewer",
                        pairedAt: Date.now(), lastSeen: Date.now() });
     savePaired(); renderPaired();
+    dbg.log("paired device " + viewerId.slice(0, 8) + " (" + (name || "Viewer") + ")");
     rotatePairToken();   // QR token is one-time
     authed.add(conn.peer);
     connViewer.set(conn.peer, viewerId);
@@ -839,11 +919,53 @@ function initCamera() {
     snapshotState();
     paint();
     refreshDevices();   // lens list, once labels are available post-permission
+    dbg.log("camera started " + describeInfo(vTrack));
+    vTrack.onended = () => dbg.log("VIDEO TRACK ENDED");
+    vTrack.onmute = () => dbg.log("video track muted by system");
+    vTrack.onunmute = () => dbg.log("video track unmuted");
+    if (navigator.getBattery) navigator.getBattery().then(b => {
+      const report = () => dbg.log("battery " + Math.round(b.level * 100) +
+                                    "% " + (b.charging ? "charging" : "NOT charging"));
+      report();
+      b.onchargingchange = report;
+      b.onlevelchange = () => { if (b.level < 0.2) report(); };
+    }).catch(() => {});
+    let lastTick = Date.now();
+    setInterval(() => {
+      const now = Date.now();
+      const gap = Math.round((now - lastTick) / 1000);
+      if (gap > 15)
+        dbg.log("page timer gap " + gap + "s (suspended/throttled? " +
+                "visibility=" + document.visibilityState + ")");
+      lastTick = now;
+      for (const c of conns.values()) {
+        if (!c.open || !authed.has(c.peer)) continue;
+        c.send({ type: "ping", t: now });
+        const age = lastPong.has(c.peer) ? now - lastPong.get(c.peer) : null;
+        if (age !== null && age > 20000 && !pulseStale.has(c.peer)) {
+          pulseStale.add(c.peer);
+          dbg.log("pulse LOST from " + c.peer.slice(0, 8) + " (last " +
+                  Math.round(age / 1000) + "s ago, conn still open)");
+        }
+      }
+      const live = [...authed].filter(p => conns.get(p) && conns.get(p).open);
+      $("cPulse").textContent = live.length
+        ? "Pulse: " + live.map(p => p.slice(0, 8) + " rtt " +
+            (rtt.get(p) !== undefined ? rtt.get(p) + "ms" : "…") +
+            ", last " + (lastPong.has(p)
+              ? Math.round((now - lastPong.get(p)) / 1000) + "s ago" : "never")
+          ).join(" · ")
+        : "Pulse: no viewer connected.";
+    }, 5000);
 
     peer = new Peer(roomId, PEER_OPTS);
-    peer.on("open", viewerCount);
-    peer.on("disconnected", () => { viewerCount(); peer.reconnect(); });
+    peer.on("open", () => { dbg.log("broker connected"); viewerCount(); });
+    peer.on("disconnected", () => {
+      dbg.log("broker DISCONNECTED (signaling lost, media may survive)");
+      viewerCount(); peer.reconnect();
+    });
     peer.on("error", err => {
+      dbg.log("peer error: " + err.type);
       if (err.type === "unavailable-id")
         status("<b>Room already open</b> — another tab/device is running " +
                "this camera. Close it, or reset the room ID here.");
@@ -852,7 +974,12 @@ function initCamera() {
     });
     answerCallRef = answerCall;
     function answerCall(call) {
+      dbg.log("answering call from " + call.peer.slice(0, 8));
       call.answer(stream);
+      if (call.peerConnection)
+        call.peerConnection.oniceconnectionstatechange = () =>
+          dbg.log("ICE " + call.peer.slice(0, 8) + " -> " +
+                  call.peerConnection.iceConnectionState);
       calls.set(call.peer, call);
       call.on("stream", remote => {
         let tile = tiles.get(call.peer);
@@ -867,6 +994,7 @@ function initCamera() {
         applySpeaker();
       });
       const drop = () => {
+        dbg.log("call closed " + call.peer.slice(0, 8));
         calls.delete(call.peer);
         const tile = tiles.get(call.peer);
         if (tile) { tile.remove(); tiles.delete(call.peer); }
@@ -880,6 +1008,7 @@ function initCamera() {
     }
     peer.on("connection", conn => {
       conns.set(conn.peer, conn);
+      dbg.log("data conn from " + conn.peer.slice(0, 8));
       const nonce = randomHex(16);
       conn.on("open", () =>
         conn.send({ type: "auth-challenge", nonce }));
@@ -888,6 +1017,7 @@ function initCamera() {
         if (msg.type === "auth") {
           const dev = paired.find(d => d.viewerId === msg.viewerId);
           if (dev && await verifyProof(dev.jwk, nonce, msg.proof)) {
+            dbg.log("authenticated " + dev.name + " " + dev.viewerId.slice(0, 8));
             dev.lastSeen = Date.now(); savePaired();
             authed.add(conn.peer);
             connViewer.set(conn.peer, dev.viewerId);
@@ -895,6 +1025,7 @@ function initCamera() {
             const held = pendingCalls.get(conn.peer);
             if (held) { pendingCalls.delete(conn.peer); answerCall(held); }
           } else {
+            dbg.log("auth rejected (not paired) " + conn.peer.slice(0, 8));
             conn.send({ type: "auth-failed", reason: "not-paired" });
             const held = pendingCalls.get(conn.peer);
             if (held) { pendingCalls.delete(conn.peer); held.close(); }
@@ -916,8 +1047,17 @@ function initCamera() {
           requestPairApproval(conn, viewerId, msg.jwk, msg.name);
           return;
         }
-        if (!authed.has(conn.peer)) return;   // no key, no service
-        if (msg.type === "cmd") apply(msg.cmd, msg.value);
+        if (!authed.has(conn.peer)) return;   // unpaired: no service
+        if (msg.type === "ping") conn.send({ type: "pong", t: msg.t });
+        else if (msg.type === "pong") {
+          lastPong.set(conn.peer, Date.now());
+          rtt.set(conn.peer, Date.now() - msg.t);
+          if (pulseStale.has(conn.peer)) {
+            pulseStale.delete(conn.peer);
+            dbg.log("pulse recovered from " + conn.peer.slice(0, 8));
+          }
+        }
+        else if (msg.type === "cmd") apply(msg.cmd, msg.value);
         else if (msg.type === "getState")
           conn.send({ type: "state", state: snapshotState() });
         else if (msg.type === "viewerState") {
@@ -925,8 +1065,15 @@ function initCamera() {
           if (tile) tile.style.display = msg.video ? "" : "none";
         }
       });
-      const drop = () => { conns.delete(conn.peer); authed.delete(conn.peer);
-                            connViewer.delete(conn.peer); };
+      const drop = () => {
+        const age = lastPong.has(conn.peer)
+          ? Math.round((Date.now() - lastPong.get(conn.peer)) / 1000) + "s ago"
+          : "never";
+        dbg.log("data conn closed " + conn.peer.slice(0, 8) +
+                " (last pulse " + age + ")");
+        conns.delete(conn.peer); authed.delete(conn.peer);
+        connViewer.delete(conn.peer); lastPong.delete(conn.peer);
+      };
       conn.on("close", drop); conn.on("error", drop);
     });
     peer.on("call", call => {
@@ -952,6 +1099,8 @@ function initCamera() {
   $("cTorch").onclick = () => apply("torch", !state.torch);
   $("cFlip").onclick = () => apply("flip");
   $("cEffZoom").onclick = () => apply("effzoom", !state.efficientZoom);
+  $("cCopyLog").onclick = e => dbg.copy(e.target);
+  $("cClearLog").onclick = () => dbg.clear();
   $("pairApprove").onclick = () => resolvePair(true);
   $("pairDeny").onclick = () => resolvePair(false);
   $("cNewPair").onclick = () => rotatePairToken();
@@ -995,6 +1144,8 @@ function initWatch(targetId, pairToken) {
   let outbound = null, blackTrack = null, silentTrack = null;
   let myVideoTrack = null, myMicTrack = null, myDevices = [];
   let redialTimer = null, backoff = 2000, generation = 0, authFailed = false;
+  const dbg = makeLogger("VIEW", "wLog");
+  let lastPongAt = 0, pulseRtt = null, pulseStale = false, authedOk = false;
 
   /* Rolling capture buffer: the remote stream is re-encoded locally with
      MediaRecorder in 200ms chunks; the header chunk is pinned and the
@@ -1200,6 +1351,11 @@ function initWatch(targetId, pairToken) {
 
   function scheduleRedial() {
     if (!started || redialTimer || authFailed) return;
+    dbg.log("connection lost, redial in " + Math.round(backoff / 1000) +
+            "s (last pulse " + (lastPongAt
+              ? Math.round((Date.now() - lastPongAt) / 1000) + "s ago" : "never") +
+            ", visibility=" + document.visibilityState + ")");
+    authedOk = false;
     status("Connection lost — reconnecting in " +
            Math.round(backoff / 1000) + "s…");
     redialTimer = setTimeout(() => {
@@ -1219,6 +1375,7 @@ function initWatch(targetId, pairToken) {
     if (!peer || peer.destroyed) return;
     teardown();
     const gen = generation;
+    dbg.log("dialing camera");
     status("Connecting to camera…");
     conn = peer.connect(targetId, { reliable: true });
     conn.on("open", () => {
@@ -1228,7 +1385,13 @@ function initWatch(targetId, pairToken) {
     });
     conn.on("data", async msg => {
       if (gen !== generation || !msg) return;
-      if (msg.type === "auth-challenge") {
+      if (msg.type === "ping") conn.send({ type: "pong", t: msg.t });
+      else if (msg.type === "pong") {
+        lastPongAt = Date.now();
+        pulseRtt = Date.now() - msg.t;
+        if (pulseStale) { pulseStale = false; dbg.log("pulse recovered"); }
+      }
+      else if (msg.type === "auth-challenge") {
         const proof = await signNonce(identity, msg.nonce);
         if (pairToken)
           conn.send({ type: "pair", token: pairToken,
@@ -1254,17 +1417,20 @@ function initWatch(targetId, pairToken) {
           : "<b>This device isn't paired.</b> Scan the QR on the camera " +
             "phone to pair it.");
       } else if (msg.type === "state") {
+        if (!authedOk) { authedOk = true; dbg.log("authenticated by camera"); }
         Object.assign(remote, msg.state); paintRemote();
         setRemoteEnabled(true);
         sendMyState();
       }
     });
-    const connDrop = () => { if (gen === generation) scheduleRedial(); };
+    const connDrop = () => { if (gen === generation) {
+      dbg.log("data conn closed"); scheduleRedial(); } };
     conn.on("close", connDrop); conn.on("error", connDrop);
 
     call = peer.call(targetId, outbound);
     call.on("stream", stream => {
       if (gen !== generation) return;
+      dbg.log("remote stream live");
       backoff = 2000;
       const v = $("remoteVideo");
       v.srcObject = stream;
@@ -1276,11 +1442,13 @@ function initWatch(targetId, pairToken) {
       };
       v.onloadedmetadata = check; check();
     });
-    const callDrop = () => { if (gen === generation) scheduleRedial(); };
+    const callDrop = () => { if (gen === generation) {
+      dbg.log("call closed"); scheduleRedial(); } };
     call.on("close", callDrop); call.on("error", callDrop);
     if (call.peerConnection) {
       call.peerConnection.oniceconnectionstatechange = () => {
         const s = call.peerConnection.iceConnectionState;
+        if (gen === generation) dbg.log("ICE -> " + s);
         if (gen === generation && (s === "failed" || s === "disconnected"))
           setTimeout(() => {
             if (gen === generation &&
@@ -1307,9 +1475,11 @@ function initWatch(targetId, pairToken) {
     keepAwake();
     paintRemote(); paintMine(); applyMySpeaker();
     peer = new Peer(PEER_OPTS);
-    peer.on("open", dial);
-    peer.on("disconnected", () => peer.reconnect());
+    peer.on("open", () => { dbg.log("broker connected"); dial(); });
+    peer.on("disconnected", () => {
+      dbg.log("broker DISCONNECTED"); peer.reconnect(); });
     peer.on("error", err => {
+      dbg.log("peer error: " + err.type);
       if (err.type === "peer-unavailable") {
         status("Camera is offline (page closed, asleep, or no network). Retrying…");
         scheduleRedial();
@@ -1319,6 +1489,31 @@ function initWatch(targetId, pairToken) {
       }
     });
   }
+  $("wCopyLog").onclick = e => dbg.copy(e.target);
+  $("wClearLog").onclick = () => dbg.clear();
+  let lastTick = Date.now();
+  setInterval(() => {
+    const now = Date.now();
+    const gap = Math.round((now - lastTick) / 1000);
+    if (gap > 15 && started)
+      dbg.log("page timer gap " + gap + "s (locked/backgrounded? " +
+              "visibility=" + document.visibilityState + ")");
+    lastTick = now;
+    if (conn && conn.open && authedOk) {
+      conn.send({ type: "ping", t: now });
+      if (lastPongAt && now - lastPongAt > 20000 && !pulseStale) {
+        pulseStale = true;
+        dbg.log("pulse LOST from camera (last " +
+                Math.round((now - lastPongAt) / 1000) +
+                "s ago, conn still open)");
+      }
+    }
+    $("wPulse").textContent = authedOk
+      ? "Pulse: rtt " + (pulseRtt !== null ? pulseRtt + "ms" : "…") +
+        ", last " + (lastPongAt
+          ? Math.round((now - lastPongAt) / 1000) + "s ago" : "never")
+      : "Pulse: not connected.";
+  }, 5000);
   $("startWatch").onclick = start;
   $("unmuteBtn").onclick = () => {
     $("unmuteBtn").classList.add("hidden");

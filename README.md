@@ -93,6 +93,22 @@ room ID and removes all pairings. Media and data are
 DTLS/SRTP-encrypted peer-to-peer; the broker sees signaling metadata
 (peer IDs, IPs), not content.
 
+## Debugging connection drops
+
+Both pages keep a persistent debug log (last 400 events, survives
+reloads) under **Debug log**, with Copy/Clear buttons. While connected,
+the devices exchange a ping/pong pulse every 5 seconds both ways; the
+log records pulse loss/recovery with RTT, broker disconnects, ICE state
+changes, auth/pairing events, visibility changes, network online/
+offline, wake-lock release, battery/charging state (camera), video
+track end/mute (camera), and — key for diagnosing a plugged-in camera
+that still drops — gaps in the page's own timer, which reveal Android
+suspending or throttling the page. Viewer drops from locking/leaving
+show up as pagehide/visibility + timer-gap entries on the viewer and
+"data conn closed (last pulse Ns ago)" on the camera, so the two logs
+together distinguish viewer-side, camera-side, network, and broker
+failures.
+
 ## Limits
 
 - STUN only, no TURN. Most home-Wi-Fi ↔ cellular pairings connect; if
