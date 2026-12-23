@@ -22,8 +22,16 @@ static page on GitHub Pages — `index.html` is the whole app.
 From the watching phone you control **both** devices:
 
 - **Dog cam**: camera on/off, mic on/off, speaker on/off + volume (your
-  voice coming out of the camera phone), flip front/rear, torch,
-  snapshot of the current frame.
+  voice coming out of the camera phone), flip front/rear, torch.
+- **Capture**: Picture (PNG of the current frame), Save last 15/30/60s,
+  and Record start/stop. While you watch, the stream is re-encoded
+  locally into a rolling ~75-second in-memory buffer, so the "save last"
+  clips cover time before you tapped. An explicit recording keeps
+  everything from its start (~19MB/min of memory at the 2.5Mbps cap)
+  and downloads when you stop it. Clips are WebM (VP9/VP8 + Opus) on
+  Android Chrome; a saved clip may start with a fraction of a second
+  from when the stream connected, and some players misreport its
+  duration — Chrome and VLC play them fine.
 - **This phone**: my camera on/off (off by default; one-way until you
   turn it on), my mic/talk on/off, my speaker on/off + volume, flip,
   fullscreen, reconnect.
@@ -56,5 +64,6 @@ ID** on the camera phone to kill a leaked link (new QR, old link dead).
   that ever bites is adding a TURN server to `PEER_OPTS` in `index.html`.
 - Signaling depends on PeerJS's free public broker being up. Media never
   passes through it.
-- 720p/24fps cap to keep the old phone cool. No recording, no motion
-  detection — live view, talkback, snapshot only.
+- 720p/24fps cap to keep the old phone cool. No motion detection, and
+  capture only exists while a viewer is watching — nothing is recorded
+  on the camera phone itself.

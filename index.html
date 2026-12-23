@@ -167,11 +167,19 @@
       <button id="rSpeaker" class="toggle" disabled>Speaker</button>
       <button id="rTorch" class="toggle" disabled>Torch</button>
       <button id="rFlip" disabled>Flip camera</button>
-      <button id="rSnapshot">Snapshot</button>
       <div class="vol wide">
         <label for="rVolume">Speaker vol</label>
         <input id="rVolume" type="range" min="0" max="1" step="0.05" value="1" disabled>
       </div>
+    </div>
+    <h2>Capture</h2>
+    <div class="status" id="bufferStatus">Buffer: waiting for stream…</div>
+    <div class="grid">
+      <button id="rPicture">Picture</button>
+      <button id="rRecord" class="toggle" disabled>Record</button>
+      <button id="rSave15" disabled>Save last 15s</button>
+      <button id="rSave30" disabled>Save last 30s</button>
+      <button id="rSave60" class="wide" disabled>Save last 60s</button>
     </div>
     <h2>This phone</h2>
     <div class="grid">
@@ -480,6 +488,109 @@ function initWatch(targetId) {
   let myVideoTrack = null, myMicTrack = null;
   let redialTimer = null, backoff = 2000, generation = 0;
 
+  /* Rolling capture buffer: the remote stream is re-encoded locally with
+     MediaRecorder in 200ms chunks; the header chunk is pinned and the
+     rest form a ~75s ring in memory, so "save last Xs" and explicit
+     Record both assemble from chunks already captured. While recording,
+     pruning stops at the record start, so a recording can run past the
+     ring (memory grows ~19MB/min at the 2.5Mbps cap). */
+  const BUFFER_MS = 75000;
+  let recorder = null, recMime = "", headerChunk = null, chunks = [];
+  let recordStart = null, bufferTimer = null;
+
+  function download(blob, name) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  function stamp() {
+    return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  }
+  function bufferBytes() {
+    return chunks.reduce((n, c) => n + c.blob.size, headerChunk ? headerChunk.size : 0);
+  }
+  function bufferSeconds() {
+    if (!chunks.length) return 0;
+    return Math.min(BUFFER_MS / 1000,
+                    Math.round((Date.now() - chunks[0].t) / 1000));
+  }
+  function paintCapture() {
+    const secs = bufferSeconds();
+    const ready = !!recorder && secs >= 2;
+    for (const id of ["rSave15", "rSave30", "rSave60", "rRecord"])
+      $(id).disabled = !ready && !recordStart;
+    paintToggle($("rRecord"), !!recordStart, "Record");
+    let txt = recorder
+      ? "Buffer: last " + secs + "s in memory · ~" +
+        (bufferBytes() / 1048576).toFixed(1) + " MB"
+      : "Buffer: waiting for stream…";
+    if (recordStart) {
+      const el = Math.round((Date.now() - recordStart) / 1000);
+      txt += " · recording " + Math.floor(el / 60) + ":" +
+             String(el % 60).padStart(2, "0");
+    }
+    $("bufferStatus").textContent = txt;
+  }
+  function pruneChunks() {
+    const cutoff = Math.min(Date.now() - BUFFER_MS,
+                            recordStart === null ? Infinity : recordStart);
+    while (chunks.length && chunks[0].t < cutoff) chunks.shift();
+  }
+  function saveSince(cutoff, label) {
+    if (!headerChunk || !chunks.length) {
+      status("Nothing buffered yet."); return;
+    }
+    const picked = chunks.filter(c => c.t >= cutoff);
+    const use = picked.length ? picked : [chunks[chunks.length - 1]];
+    const secs = Math.max(1, Math.round((Date.now() - use[0].t) / 1000));
+    const ext = recMime.includes("mp4") ? "mp4" : "webm";
+    download(new Blob([headerChunk, ...use.map(c => c.blob)],
+                      { type: recMime }),
+             "quick-camera-" + label + "-" + secs + "s-" + stamp() + "." + ext);
+    status("Saved " + label + " (" + secs + "s).");
+  }
+  function startBuffer(stream) {
+    stopBuffer(false);
+    if (!window.MediaRecorder) {
+      $("bufferStatus").textContent = "Buffer: MediaRecorder unsupported here.";
+      return;
+    }
+    recMime = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus",
+               "video/webm", "video/mp4"]
+      .find(m => MediaRecorder.isTypeSupported(m)) || "";
+    try {
+      recorder = new MediaRecorder(stream, {
+        mimeType: recMime || undefined,
+        videoBitsPerSecond: 2500000, audioBitsPerSecond: 64000 });
+    } catch (e) {
+      recorder = null;
+      $("bufferStatus").textContent = "Buffer failed: " + e.message;
+      return;
+    }
+    recMime = recorder.mimeType || recMime;
+    headerChunk = null; chunks = [];
+    recorder.ondataavailable = e => {
+      if (!e.data || !e.data.size) return;
+      if (!headerChunk) headerChunk = e.data;
+      else { chunks.push({ t: Date.now(), blob: e.data }); pruneChunks(); }
+    };
+    recorder.start(200);
+    if (!bufferTimer) bufferTimer = setInterval(paintCapture, 1000);
+    paintCapture();
+  }
+  function stopBuffer(saveRecording) {
+    if (recordStart && saveRecording) saveSince(recordStart, "recording");
+    recordStart = null;
+    if (recorder && recorder.state !== "inactive") {
+      recorder.ondataavailable = null;
+      try { recorder.stop(); } catch (e) {}
+    }
+    recorder = null; headerChunk = null; chunks = [];
+    paintCapture();
+  }
+
   const status = html => { $("watchStatus").innerHTML = html; };
   function paintRemote() {
     paintToggle($("rVideo"), remote.video, "Camera");
@@ -551,6 +662,7 @@ function initWatch(targetId) {
   }
   function teardown() {
     generation++;
+    stopBuffer(true);   // a live recording is saved, not lost, on redial
     if (conn) { try { conn.close(); } catch (e) {} conn = null; }
     if (call) { try { call.close(); } catch (e) {} call = null; }
     setRemoteEnabled(false);
@@ -580,6 +692,7 @@ function initWatch(targetId) {
       backoff = 2000;
       const v = $("remoteVideo");
       v.srcObject = stream;
+      startBuffer(stream);
       applyMySpeaker();
       const check = () => {
         if (v.videoWidth)
@@ -637,18 +750,34 @@ function initWatch(targetId) {
   $("rTorch").onclick = () => sendCmd("torch", !remote.torch);
   $("rFlip").onclick = () => sendCmd("flip");
   $("rVolume").oninput = e => sendCmd("volume", e.target.value);
-  $("rSnapshot").onclick = () => {
+  $("rPicture").onclick = () => {
     const v = $("remoteVideo");
-    if (!v.videoWidth) return;
+    if (!v.videoWidth) { status("No picture yet — stream not live."); return; }
     const c = document.createElement("canvas");
     c.width = v.videoWidth; c.height = v.videoHeight;
     c.getContext("2d").drawImage(v, 0, 0);
-    const a = document.createElement("a");
-    a.href = c.toDataURL("image/png");
-    a.download = "quick-camera-" +
-      new Date().toISOString().replace(/[:.]/g, "-") + ".png";
-    a.click();
+    c.toBlob(blob => {
+      if (blob) { download(blob, "quick-camera-" + stamp() + ".png");
+                  status("Picture saved."); }
+    }, "image/png");
   };
+  $("rSave15").onclick = () => saveSince(Date.now() - 15000, "last");
+  $("rSave30").onclick = () => saveSince(Date.now() - 30000, "last");
+  $("rSave60").onclick = () => saveSince(Date.now() - 60000, "last");
+  $("rRecord").onclick = () => {
+    if (!recordStart) {
+      recordStart = Date.now();
+      status("Recording — tap Record again to stop and save.");
+    } else {
+      saveSince(recordStart, "recording");
+      recordStart = null;
+      pruneChunks();
+    }
+    paintCapture();
+  };
+  window.addEventListener("beforeunload", e => {
+    if (recordStart) { e.preventDefault(); e.returnValue = ""; }
+  });
 
   /* this phone's controls */
   $("wCamera").onclick = async () => {
