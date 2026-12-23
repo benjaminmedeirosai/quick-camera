@@ -43,7 +43,12 @@ Under each device's controls, every setting that phone's camera/mic
 actually exposes (via `getCapabilities()`) gets a control: resolution,
 frame rate, zoom, focus/exposure/white-balance modes and their manual
 values, brightness/contrast/etc. where supported, pan/tilt where
-supported, and mic echo-cancel/noise-suppress/auto-gain. The list is
+supported, and mic echo-cancel/noise-suppress/auto-gain. If the phone
+exposes its separate lenses as separate cameras, a Lens/camera picker
+appears too — that is the only true optical-zoom route on the web; the
+Zoom slider is the browser/HAL zoom constraint, which is digital crop
+on most phones (some logical multi-cameras switch lenses inside the
+HAL as zoom rises, but the web API can't tell you if yours does). The list is
 generated per device, so the two phones may show different settings;
 the camera phone shows the same list locally. Manual values (focus
 distance, exposure time, color temperature) generally only take effect

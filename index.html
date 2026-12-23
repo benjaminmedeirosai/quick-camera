@@ -298,11 +298,27 @@ const AUDIO_SETTINGS = [
   ["echoCancellation", "Echo cancel"], ["noiseSuppression", "Noise suppress"],
   ["autoGainControl", "Auto gain"]
 ];
-function describeSettings(vTrack, aTrack) {
+async function listCameras() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    return devs.filter(d => d.kind === "videoinput")
+      .map((d, i) => ({ deviceId: d.deviceId,
+                        label: d.label || ("Camera " + (i + 1)) }));
+  } catch (e) { return []; }
+}
+function describeSettings(vTrack, aTrack, devices) {
   const out = [];
   if (vTrack) {
     const caps = vTrack.getCapabilities ? vTrack.getCapabilities() : {};
     const cur = vTrack.getSettings ? vTrack.getSettings() : {};
+    /* Separate lenses (ultra-wide / tele) appear here as separate devices
+       on phones whose browser exposes them; picking one is the only true
+       optical-zoom route the web platform offers. */
+    if (devices && devices.length > 1)
+      out.push({ key: "_device", label: "Lens / camera", type: "select",
+                 options: devices.map(d => d.deviceId),
+                 optionLabels: devices.map(d => d.label),
+                 value: cur.deviceId || devices[0].deviceId });
     const heights = [480, 720, 1080]
       .filter(h => !caps.height || h <= caps.height.max);
     if (heights.length > 1)
@@ -460,7 +476,7 @@ function initCamera() {
 
   const state = { video: true, mic: true, speaker: true, volume: 1,
                   facing: "environment", torch: false, torchAvailable: false,
-                  settings: [], info: "" };
+                  settings: [], info: "", devices: [] };
   let stream = null, peer = null, started = false, dimTimer = null;
   const conns = new Map();   // peerId -> data connection
   const calls = new Map();   // peerId -> media call
@@ -486,7 +502,8 @@ function initCamera() {
   function snapshotState() {
     if (stream) {
       state.settings = describeSettings(stream.getVideoTracks()[0],
-                                        stream.getAudioTracks()[0]);
+                                        stream.getAudioTracks()[0],
+                                        state.devices);
       state.info = describeInfo(stream.getVideoTracks()[0]);
     }
     return state;
@@ -514,6 +531,13 @@ function initCamera() {
       else if (cmd === "mic") { state.mic = !!value; if (aTrack) aTrack.enabled = state.mic; }
       else if (cmd === "speaker") { state.speaker = !!value; applySpeaker(); }
       else if (cmd === "volume") { state.volume = Math.min(1, Math.max(0, +value || 0)); applySpeaker(); }
+      else if (cmd === "setting" && value.key === "_device") {
+        const s = await navigator.mediaDevices.getUserMedia({
+          video: Object.assign(videoConstraints(state.facing),
+                               { deviceId: { exact: value.value } }),
+          audio: false });
+        switchVideoTrack(s.getVideoTracks()[0]);
+      }
       else if (cmd === "setting") await applySetting(stream, value.key, value.value);
       else if (cmd === "torch") {
         if (vTrack && state.torchAvailable) {
@@ -523,18 +547,27 @@ function initCamera() {
       }
       else if (cmd === "flip") {
         const next = state.facing === "environment" ? "user" : "environment";
-        const track = await getVideoTrack(next);
-        track.enabled = state.video;
-        if (vTrack) { stream.removeTrack(vTrack); vTrack.stop(); }
-        stream.addTrack(track);
-        $("localVideo").srcObject = stream;
-        for (const call of calls.values()) replaceSenderTrack(call, track);
+        switchVideoTrack(await getVideoTrack(next));
         state.facing = next;
-        state.torch = false;
-        state.torchAvailable = !!(track.getCapabilities &&
-                                  track.getCapabilities().torch);
       }
     } catch (e) { status("Control failed: " + e.message); }
+    broadcast();
+  }
+  function switchVideoTrack(track) {
+    const old = stream.getVideoTracks()[0];
+    track.enabled = state.video;
+    if (old) { stream.removeTrack(old); old.stop(); }
+    stream.addTrack(track);
+    $("localVideo").srcObject = stream;
+    for (const call of calls.values()) replaceSenderTrack(call, track);
+    const s = track.getSettings ? track.getSettings() : {};
+    if (s.facingMode) state.facing = s.facingMode;
+    state.torch = false;
+    state.torchAvailable = !!(track.getCapabilities &&
+                              track.getCapabilities().torch);
+  }
+  async function refreshDevices() {
+    state.devices = await listCameras();
     broadcast();
   }
 
@@ -566,6 +599,7 @@ function initCamera() {
     keepAwake();
     snapshotState();
     paint();
+    refreshDevices();   // lens list, once labels are available post-permission
 
     peer = new Peer(roomId, PEER_OPTS);
     peer.on("open", viewerCount);
@@ -664,7 +698,7 @@ function initWatch(targetId) {
                  facing: "user" };
   let peer = null, conn = null, call = null, started = false;
   let outbound = null, blackTrack = null, silentTrack = null;
-  let myVideoTrack = null, myMicTrack = null;
+  let myVideoTrack = null, myMicTrack = null, myDevices = [];
   let redialTimer = null, backoff = 2000, generation = 0;
 
   /* Rolling capture buffer: the remote stream is re-encoded locally with
@@ -790,13 +824,27 @@ function initWatch(targetId) {
       ? describeInfo(myVideoTrack)
       : "Turn on My camera to see its settings.";
     renderSettings($("wSettings"),
-                   describeSettings(myVideoTrack, myMicTrack),
+                   describeSettings(myVideoTrack, myMicTrack, myDevices),
                    async (key, value) => {
                      try {
-                       await applySetting({
-                         getVideoTracks: () => myVideoTrack ? [myVideoTrack] : [],
-                         getAudioTracks: () => myMicTrack ? [myMicTrack] : []
-                       }, key, value);
+                       if (key === "_device") {
+                         const s = await navigator.mediaDevices.getUserMedia({
+                           video: Object.assign(videoConstraints(mine.facing),
+                                                { deviceId: { exact: value } }),
+                           audio: false });
+                         const track = s.getVideoTracks()[0];
+                         swapOutbound(track);
+                         if (myVideoTrack) myVideoTrack.stop();
+                         myVideoTrack = track;
+                         const st = track.getSettings ? track.getSettings() : {};
+                         if (st.facingMode) mine.facing = st.facingMode;
+                         $("selfVideo").srcObject = new MediaStream([track]);
+                       } else {
+                         await applySetting({
+                           getVideoTracks: () => myVideoTrack ? [myVideoTrack] : [],
+                           getAudioTracks: () => myMicTrack ? [myMicTrack] : []
+                         }, key, value);
+                       }
                      } catch (e) { status("Setting failed: " + e.message); }
                      paintMine();
                    });
@@ -984,6 +1032,7 @@ function initWatch(targetId) {
         $("selfVideo").srcObject = new MediaStream([myVideoTrack]);
         $("selfVideo").classList.remove("hidden");
         mine.camera = true;
+        listCameras().then(d => { myDevices = d; paintMine(); });
       } else {
         swapOutbound(blackTrack);
         if (myVideoTrack) { myVideoTrack.stop(); myVideoTrack = null; }
