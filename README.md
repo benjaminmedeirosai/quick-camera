@@ -2,8 +2,7 @@
 
 A one-page WebRTC dog cam. An old Android phone stays plugged in as the
 camera; your phone watches it from anywhere. Signaling is PeerJS's public
-broker, media is peer-to-peer with a TURN relay fallback for hostile
-networks (hotel Wi-Fi). Hosted as a
+broker, media is peer-to-peer (STUN only, no TURN server). Hosted as a
 static page on GitHub Pages — `index.html` is the whole app.
 
 ## Setup
@@ -119,18 +118,10 @@ failures.
 
 ## Limits
 
-- Hotel/corporate Wi-Fi often blocks UDP or isolates clients, which
-  kills direct peer-to-peer even after captive-portal login. The
-  **TURN relay fallback** (on by default, toggle on both pages) adds
-  OpenRelay TURN servers on ports 80/443 incl. TLS, which look like
-  normal web traffic; ICE still prefers a direct path and only relays
-  when direct fails. Media stays DTLS-encrypted end to end — the relay
-  sees ciphertext and connection metadata, not video. The public demo
-  credentials can be rate-limited or revoked; for a private relay,
-  create a free Metered account (or run coturn) and swap the
-  credentials in `peerOpts()` in `index.html`. Note each device must
-  still complete the hotel captive-portal login itself, and portal
-  sessions expire.
+- STUN only, no TURN (Ben's call). Most home-Wi-Fi / cellular / hotspot
+  pairings connect; hotel Wi-Fi that blocks UDP or isolates clients
+  will not, even after captive-portal login. A TURN relay would fix
+  that if it ever matters enough.
 - Signaling depends on PeerJS's free public broker being up. Media never
   passes through it.
 - 720p/24fps cap to keep the old phone cool. No motion detection, and

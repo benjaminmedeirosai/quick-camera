@@ -185,12 +185,8 @@
     </div>
     <h2>Room</h2>
     <div class="grid">
-      <button id="cTurn" class="toggle wide">TURN relay fallback (hotel Wi-Fi)</button>
       <button id="cReset" class="wide">Reset room (new QR, paired devices removed)</button>
     </div>
-    <p class="note">Relay is only used when a direct connection fails
-       (hotel/corporate Wi-Fi blocking UDP or isolating clients). Media
-       stays end-to-end encrypted. Changing this reloads the page.</p>
     <h2>Debug log</h2>
     <div class="status" id="cPulse">Pulse: no viewer connected.</div>
     <div class="grid">
@@ -258,7 +254,6 @@
       <button id="wEffZoom" class="toggle">Scale down with zoom</button>
       <button id="wFullscreen">Fullscreen</button>
       <button id="wReconnect">Reconnect</button>
-      <button id="wTurn" class="toggle wide">TURN relay fallback (hotel Wi-Fi)</button>
       <div class="vol wide">
         <label for="wVolume">Speaker vol</label>
         <input id="wVolume" type="range" min="0" max="1" step="0.05" value="1">
@@ -289,33 +284,18 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script>
 "use strict";
-const APP_VERSION = "2026-12-23.4";
+const APP_VERSION = "2026-12-23.5";
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
-/* STUN for direct connections, plus a TURN relay fallback (OpenRelay
-   public credentials) for networks that block UDP / isolate clients —
-   hotel Wi-Fi being the classic case. ICE prefers direct host/srflx
-   candidates, so the relay is only used when direct fails; media stays
-   DTLS-encrypted end to end, the relay sees only ciphertext + metadata.
-   Public demo credentials can be rate-limited/revoked; for a private
-   relay, swap in your own Metered/coturn credentials here. */
-const turnEnabled = () => localStorage.getItem("qc-turn") !== "0";
+/* STUN only, per Ben's call: no TURN relay. Direct connections work on
+   home Wi-Fi / cellular / hotspot; hotel Wi-Fi that blocks UDP or
+   isolates clients will fail to connect (accepted limitation). */
 function peerOpts() {
-  const iceServers = [
+  return { config: { iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" }
-  ];
-  if (turnEnabled()) iceServers.push(
-    { urls: "turn:openrelay.metered.ca:80",
-      username: "openrelayproject", credential: "openrelayproject" },
-    { urls: "turn:openrelay.metered.ca:443",
-      username: "openrelayproject", credential: "openrelayproject" },
-    { urls: "turn:openrelay.metered.ca:443?transport=tcp",
-      username: "openrelayproject", credential: "openrelayproject" },
-    { urls: "turns:openrelay.metered.ca:443?transport=tcp",
-      username: "openrelayproject", credential: "openrelayproject" });
-  return { config: { iceServers } };
+  ]}};
 }
 
 function randomHex(n) {
@@ -872,7 +852,6 @@ function initCamera() {
     paintToggle($("cSpeaker"), state.speaker, "Speaker");
     paintToggle($("cTorch"), state.torch, "Torch");
     paintToggle($("cEffZoom"), state.efficientZoom, "Scale down with zoom");
-    paintToggle($("cTurn"), turnEnabled(), "TURN relay fallback (hotel Wi-Fi)");
     $("cTorch").disabled = !state.torchAvailable;
     if (document.activeElement !== $("cVolume")) $("cVolume").value = state.volume;
     $("cInfo").textContent = state.info;
@@ -1277,10 +1256,6 @@ function initCamera() {
   $("cTorch").onclick = () => apply("torch", !state.torch);
   $("cFlip").onclick = () => apply("flip");
   $("cEffZoom").onclick = () => apply("effzoom", !state.efficientZoom);
-  $("cTurn").onclick = () => {
-    localStorage.setItem("qc-turn", turnEnabled() ? "0" : "1");
-    location.reload();
-  };
   $("cCopyLog").onclick = e => dbg.copy(e.target);
   $("cClearLog").onclick = () => dbg.clear();
   $("pairApprove").onclick = () => resolvePair(true);
@@ -1455,7 +1430,6 @@ function initWatch(targetId, pairToken) {
     paintToggle($("wMic"), mine.mic, "My mic (talk)");
     paintToggle($("wSpeaker"), mine.speaker, "My speaker");
     paintToggle($("wEffZoom"), mine.efficientZoom, "Scale down with zoom");
-    paintToggle($("wTurn"), turnEnabled(), "TURN relay fallback (hotel Wi-Fi)");
     $("wInfo").textContent = myVideoTrack
       ? describeInfo(myVideoTrack)
       : "Turn on My camera to see its settings.";
@@ -1835,10 +1809,6 @@ function initWatch(targetId, pairToken) {
     else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
   };
   $("wReconnect").onclick = () => { backoff = 2000; dial(); };
-  $("wTurn").onclick = () => {
-    localStorage.setItem("qc-turn", turnEnabled() ? "0" : "1");
-    location.reload();
-  };
 
   /* View zoom/pan: digital, this phone only. Pinch or +/- zooms the
      received picture, drag pans within it, double-tap resets. When the
