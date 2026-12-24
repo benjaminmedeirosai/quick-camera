@@ -60,7 +60,14 @@ high-res sensor readout with real detail to spare. The list is
 generated per device, so the two phones may show different settings;
 the camera phone shows the same list locally. Manual values (focus
 distance, exposure time, color temperature) generally only take effect
-when the matching mode is set to manual.
+when the matching mode is set to manual. Each setting has a **?** with
+an explanation, and after you change one it reports what the device
+actually settled on: ✓ device reports X, ⚠ asked X / device reports Y
+(ignored or clamped — often a mode dependency), or ✗ with the error.
+**View zoom** on the watching phone is separate: pinch or +/− zooms
+the received picture digitally, drag pans within it, double-tap
+resets. If the camera exposes hardware pan/tilt, dragging at 1× view
+zoom instead shifts the camera's field of view.
 
 ## Keeping the camera alive
 

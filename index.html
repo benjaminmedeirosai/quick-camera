@@ -65,6 +65,14 @@
     background:var(--panel2); border:1px solid var(--line); border-radius:10px;
     padding:10px; min-height:44px}
   .setrow button.toggle{min-height:44px; padding:8px 10px 8px 32px}
+  .setrow .lab{display:flex; align-items:center; gap:4px}
+  .helpbtn{flex:0 0 auto; width:22px; height:22px; min-height:22px;
+    padding:0; border-radius:50%; font-size:.75rem; color:var(--muted)}
+  .sethelp{grid-column:1/-1; color:var(--faint); font-size:.82rem;
+    line-height:1.45; padding:0 2px 8px}
+  .setfb{grid-column:1/-1; font-size:.82rem; padding:0 2px 6px}
+  .setfb.ok{color:#8fd0a8} .setfb.diff{color:#ffbd5a}
+  .setfb.error{color:#ff7a66} .setfb.pending{color:var(--faint)}
   .info{color:var(--faint); font-size:.85rem; margin-top:8px}
   .log{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.72rem;
     line-height:1.5; color:var(--muted); background:var(--panel);
@@ -74,9 +82,10 @@
   /* viewer */
   #watchView{position:fixed; inset:0; display:flex; flex-direction:column;
     background:#000}
-  #remoteWrap{position:relative; flex:1; min-height:0}
+  #remoteWrap{position:relative; flex:1; min-height:0; overflow:hidden;
+    touch-action:none}
   #remoteVideo{position:absolute; inset:0; width:100%; height:100%;
-    object-fit:contain; background:#000}
+    object-fit:contain; background:#000; transform-origin:center}
   #selfVideo{position:absolute; right:12px; top:12px; width:104px;
     aspect-ratio:3/4; object-fit:cover; border-radius:10px;
     border:1px solid var(--line); background:#000}
@@ -217,6 +226,16 @@
     </div>
     <div class="info" id="rInfo"></div>
     <div class="settings" id="rSettings"></div>
+    <h2>View zoom (this phone)</h2>
+    <div class="grid">
+      <button id="vZoomOut">− Zoom out</button>
+      <button id="vZoomIn">+ Zoom in</button>
+      <button id="vZoomReset" class="wide">Reset view (1×)</button>
+    </div>
+    <p class="note">Pinch or use +/− to zoom the picture on this phone,
+       drag to pan, double-tap to reset. This is digital zoom of what
+       already arrived — the Dog cam Zoom slider above is what makes the
+       camera send a tighter crop.</p>
     <h2>Capture</h2>
     <div class="status" id="bufferStatus">Buffer: waiting for stream…</div>
     <div class="grid">
@@ -265,7 +284,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script>
 "use strict";
-const APP_VERSION = "2026-12-23.2";
+const APP_VERSION = "2026-12-23.3";
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
@@ -513,6 +532,61 @@ const AUDIO_SETTINGS = [
   ["echoCancellation", "Echo cancel"], ["noiseSuppression", "Noise suppress"],
   ["autoGainControl", "Auto gain"]
 ];
+const SETTING_HELP = {
+  _device: "Which physical lens/camera to use. Separate entries (ultra-wide, tele) are the only true optical zoom — switching lens changes the actual optics, unlike the Zoom slider's crop.",
+  _res: "Capture resolution the camera encodes and sends. Higher = sharper but more bandwidth, heat, and battery. 720p is the sweet spot for a dog cam.",
+  _fps: "Frames per second captured/sent. Lower = less bandwidth and heat, choppier motion. 24 is plenty unless the dog is sprinting.",
+  zoom: "Camera-side zoom, applied before encoding so only the cropped region is sent. Digital crop on most phones (some switch lenses internally). With 'Scale down with zoom' on, the sent resolution/bitrate drop with zoom instead of upsampling the crop.",
+  focusDistance: "Manual focus distance in meters. Only takes effect when Focus mode is 'manual'. Set Focus mode back to 'continuous' for autofocus.",
+  focusMode: "'continuous' = autofocus tracking. 'manual' = fixed at Focus distance. 'single-shot' = focus once. Manual focus is handy if autofocus hunts in low light.",
+  exposureCompensation: "Brighten/darken vs. the auto-exposure target, in EV stops. Works while Exposure mode is 'continuous'.",
+  exposureTime: "Manual shutter time. Only with Exposure mode 'manual'. Longer = brighter but motion-blurred; shorter = darker, crisper.",
+  exposureMode: "'continuous' = auto exposure. 'manual' = fixed Exposure time + ISO. Manual stops brightness pumping when lights/TV flicker in frame.",
+  iso: "Manual sensor gain. Only with Exposure mode 'manual'. Higher = brighter and noisier.",
+  colorTemperature: "Manual white-balance temperature in Kelvin. Only with White balance 'manual'. Lower = warmer/oranger, higher = cooler/bluer.",
+  whiteBalanceMode: "'continuous' = auto white balance. 'manual' = fixed Color temp.",
+  brightness: "Image brightness adjustment in the camera pipeline (not screen brightness).",
+  contrast: "Image contrast adjustment. Higher crushes shadows/highlights apart; lower flattens.",
+  saturation: "Color intensity. 0-ish can approach grayscale on some phones.",
+  sharpness: "Edge enhancement. Too high = halos/artifacts, and wastes bitrate encoding fake detail.",
+  pan: "Hardware pan of the camera's field of view, if the device exposes it. Combined with zoom, this shifts which part of the scene the crop shows.",
+  tilt: "Hardware tilt of the camera's field of view, if the device exposes it.",
+  resizeMode: "How the browser resizes the capture to the requested resolution: 'crop-and-scale' crops to aspect, 'none' sends the sensor's native size.",
+  echoCancellation: "Removes speaker output from the mic signal. Keep on if this device's speaker is playing the other side, or you'll get echo/feedback.",
+  noiseSuppression: "Filters steady background noise (fan, AC) from the mic. Can make quiet dog sounds harder to hear.",
+  autoGainControl: "Automatically rides mic volume. Off = fixed level, quieter but more predictable."
+};
+/* Tracks requested vs. device-reported values so a setting that the
+   hardware ignores or clamps is visible instead of silently snapping. */
+function makeSettingFeedback(onChange) {
+  const map = {};
+  return {
+    map,
+    request(key, value) {
+      map[key] = { state: "pending", requested: value };
+      onChange();
+      setTimeout(() => {
+        if (map[key] && map[key].state === "pending") {
+          map[key] = { state: "error", requested: value,
+                       msg: "no response from device" };
+          onChange();
+        }
+      }, 5000);
+    },
+    settle(key, actual, error) {
+      const req = map[key] ? map[key].requested : undefined;
+      if (error) map[key] = { state: "error", requested: req, msg: error };
+      else {
+        const match = typeof actual === "number" && typeof req === "number"
+          ? Math.abs(actual - req) <= Math.max(0.02, Math.abs(req) * 0.03)
+          : String(actual) === String(req);
+        map[key] = { state: match ? "ok" : "diff",
+                     requested: req, actual };
+      }
+      onChange();
+    }
+  };
+}
 async function listCameras() {
   try {
     const devs = await navigator.mediaDevices.enumerateDevices();
@@ -601,21 +675,45 @@ async function applySetting(stream, key, value) {
     await vTrack.applyConstraints(
       { advanced: [{ [key]: num ? +value : value }] });
   }
+  /* Read back what the device actually settled on. */
+  const vs = vTrack && vTrack.getSettings ? vTrack.getSettings() : {};
+  const as = aTrack && aTrack.getSettings ? aTrack.getSettings() : {};
+  if (key === "_res") return vs.height;
+  if (key === "_fps") return vs.frameRate ? Math.round(vs.frameRate) : undefined;
+  if (AUDIO_SETTINGS.some(([k]) => k === key)) return !!as[key];
+  return vs[key];
 }
 function fmtVal(v) {
   return typeof v === "number"
     ? String(Math.round(v * 100) / 100) : String(v);
 }
-function renderSettings(el, descriptors, onSet) {
-  const sig = JSON.stringify(descriptors || []);
+const openHelp = new WeakMap();   // el -> Set of keys with help expanded
+function renderSettings(el, descriptors, onSet, feedback) {
+  const sig = JSON.stringify([descriptors || [], feedback || {}]);
   if (el.dataset.sig === sig) return;   // don't rebuild under a dragging thumb
   el.dataset.sig = sig;
+  if (!openHelp.has(el)) openHelp.set(el, new Set());
+  const open = openHelp.get(el);
   el.innerHTML = "";
   for (const d of descriptors || []) {
     const row = document.createElement("div");
     row.className = "setrow";
     const lab = document.createElement("label");
-    lab.textContent = d.label;
+    lab.className = "lab";
+    const labText = document.createElement("span");
+    labText.textContent = d.label;
+    lab.appendChild(labText);
+    if (SETTING_HELP[d.key]) {
+      const q = document.createElement("button");
+      q.className = "helpbtn"; q.textContent = "?";
+      q.setAttribute("aria-label", "About " + d.label);
+      q.onclick = () => {
+        open.has(d.key) ? open.delete(d.key) : open.add(d.key);
+        el.dataset.sig = "";   // force re-render
+        renderSettings(el, descriptors, onSet, feedback);
+      };
+      lab.appendChild(q);
+    }
     row.appendChild(lab);
     const val = document.createElement("span");
     val.className = "val";
@@ -643,11 +741,30 @@ function renderSettings(el, descriptors, onSet) {
       const btn = document.createElement("button");
       btn.className = "toggle";
       paintToggle(btn, d.value, d.label);
-      lab.textContent = "";
+      labText.textContent = "";
       btn.onclick = () => onSet(d.key, !d.value);
       row.appendChild(btn);
     }
     row.appendChild(val);
+    const fb = feedback && feedback[d.key];
+    if (fb) {
+      const fbEl = document.createElement("div");
+      fbEl.className = "setfb " + fb.state;
+      fbEl.textContent =
+        fb.state === "pending" ? "… applying " + fmtVal(fb.requested) :
+        fb.state === "ok" ? "✓ device reports " + fmtVal(fb.actual) :
+        fb.state === "diff" ? "⚠ asked " + fmtVal(fb.requested) +
+                              ", device reports " + fmtVal(fb.actual) +
+                              " (ignored/clamped — check mode settings)" :
+        "✗ " + (fb.msg || "failed");
+      row.appendChild(fbEl);
+    }
+    if (open.has(d.key) && SETTING_HELP[d.key]) {
+      const help = document.createElement("div");
+      help.className = "sethelp";
+      help.textContent = SETTING_HELP[d.key];
+      row.appendChild(help);
+    }
     el.appendChild(row);
   }
 }
@@ -716,6 +833,7 @@ function initCamera() {
   const pendingCalls = new Map();  // peerId -> call held until auth
   const connViewer = new Map();    // peerId -> paired viewerId
   const dbg = makeLogger("CAM", "cLog");
+  const fbCam = makeSettingFeedback(() => paint());
   const lastPong = new Map();      // peerId -> timestamp
   const rtt = new Map();           // peerId -> ms
   const pulseStale = new Set();
@@ -737,7 +855,8 @@ function initCamera() {
     if (document.activeElement !== $("cVolume")) $("cVolume").value = state.volume;
     $("cInfo").textContent = state.info;
     renderSettings($("cSettings"), state.settings,
-                   (key, value) => apply("setting", { key, value }));
+                   (key, value) => apply("setting", { key, value }),
+                   fbCam.map);
   }
   function snapshotState() {
     if (stream) {
@@ -857,6 +976,8 @@ function initCamera() {
     if (!stream) return;
     const vTrack = stream.getVideoTracks()[0];
     const aTrack = stream.getAudioTracks()[0];
+    let settingResult = null;
+    if (cmd === "setting") fbCam.request(value.key, value.value);
     try {
       if (cmd === "video") { state.video = !!value; if (vTrack) vTrack.enabled = state.video; }
       else if (cmd === "mic") { state.mic = !!value; if (aTrack) aTrack.enabled = state.mic; }
@@ -868,11 +989,15 @@ function initCamera() {
                                { deviceId: { exact: value.value } }),
           audio: false });
         switchVideoTrack(s.getVideoTracks()[0]);
+        const ns = stream.getVideoTracks()[0].getSettings();
+        settingResult = { key: "_device", actual: ns.deviceId };
       }
       else if (cmd === "effzoom") state.efficientZoom = !!value;
       else if (cmd === "setting") {
-        await applySetting(stream, value.key, value.value);
-        if (value.key === "zoom") state.zoom = +value.value;
+        const actual = await applySetting(stream, value.key, value.value);
+        settingResult = { key: value.key, actual };
+        if (value.key === "zoom")
+          state.zoom = typeof actual === "number" ? actual : +value.value;
         if (value.key === "_res") state.baseRes = +value.value;
       }
       else if (cmd === "torch") {
@@ -886,7 +1011,18 @@ function initCamera() {
         switchVideoTrack(await getVideoTrack(next));
         state.facing = next;
       }
-    } catch (e) { status("Control failed: " + e.message); }
+    } catch (e) {
+      status("Control failed: " + e.message);
+      if (cmd === "setting")
+        settingResult = { key: value.key, error: e.message };
+    }
+    if (settingResult) {
+      fbCam.settle(settingResult.key, settingResult.actual,
+                   settingResult.error);
+      for (const c of conns.values())
+        if (c.open && authed.has(c.peer))
+          c.send({ type: "setting-result", ...settingResult });
+    }
     broadcast();
   }
   function switchVideoTrack(track) {
@@ -1165,6 +1301,8 @@ function initWatch(targetId, pairToken) {
   let myVideoTrack = null, myMicTrack = null, myDevices = [];
   let redialTimer = null, backoff = 2000, generation = 0, authFailed = false;
   const dbg = makeLogger("VIEW", "wLog");
+  const fbRemote = makeSettingFeedback(() => paintRemote());
+  const fbMine = makeSettingFeedback(() => paintMine());
   let lastPongAt = 0, pulseRtt = null, pulseStale = false, authedOk = false;
   let stage = "idle", dialAt = 0, stageWarned = false, streamLive = false;
 
@@ -1282,7 +1420,9 @@ function initWatch(targetId, pairToken) {
     if (document.activeElement !== $("rVolume")) $("rVolume").value = remote.volume;
     $("rInfo").textContent = remote.info || "";
     renderSettings($("rSettings"), remote.settings,
-                   (key, value) => sendCmd("setting", { key, value }));
+                   (key, value) => { fbRemote.request(key, value);
+                                     sendCmd("setting", { key, value }); },
+                   fbRemote.map);
   }
   function paintMine() {
     paintToggle($("wCamera"), mine.camera, "My camera");
@@ -1295,6 +1435,7 @@ function initWatch(targetId, pairToken) {
     renderSettings($("wSettings"),
                    describeSettings(myVideoTrack, myMicTrack, myDevices),
                    async (key, value) => {
+                     fbMine.request(key, value);
                      try {
                        if (key === "_device") {
                          const s = await navigator.mediaDevices.getUserMedia({
@@ -1311,19 +1452,26 @@ function initWatch(targetId, pairToken) {
                          applyEncoding(call, mine.zoom, mine.baseRes,
                                        mine.efficientZoom);
                          $("selfVideo").srcObject = new MediaStream([track]);
+                         fbMine.settle(key, st.deviceId);
                        } else {
-                         await applySetting({
+                         const actual = await applySetting({
                            getVideoTracks: () => myVideoTrack ? [myVideoTrack] : [],
                            getAudioTracks: () => myMicTrack ? [myMicTrack] : []
                          }, key, value);
-                         if (key === "zoom") mine.zoom = +value;
+                         fbMine.settle(key, actual);
+                         if (key === "zoom")
+                           mine.zoom = typeof actual === "number" ? actual : +value;
                          if (key === "_res") mine.baseRes = +value;
                          applyEncoding(call, mine.zoom, mine.baseRes,
                                        mine.efficientZoom);
                        }
-                     } catch (e) { status("Setting failed: " + e.message); }
+                     } catch (e) {
+                       status("Setting failed: " + e.message);
+                       fbMine.settle(key, undefined, e.message);
+                     }
                      paintMine();
-                   });
+                   },
+                   fbMine.map);
   }
   function setRemoteEnabled(on) {
     for (const id of ["rVideo","rMic","rSpeaker","rFlip","rVolume","rEffZoom"])
@@ -1440,6 +1588,8 @@ function initWatch(targetId, pairToken) {
             "QR on the camera phone."
           : "<b>This device isn't paired.</b> Scan the QR on the camera " +
             "phone to pair it.");
+      } else if (msg.type === "setting-result") {
+        fbRemote.settle(msg.key, msg.actual, msg.error);
       } else if (msg.type === "state") {
         if (!authedOk) { authedOk = true; stage = "stream";
                          dbg.log("authenticated by camera"); }
@@ -1658,6 +1808,90 @@ function initWatch(targetId, pairToken) {
     else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
   };
   $("wReconnect").onclick = () => { backoff = 2000; dial(); };
+
+  /* View zoom/pan: digital, this phone only. Pinch or +/- zooms the
+     received picture, drag pans within it, double-tap resets. When the
+     camera exposes hardware pan/tilt and view zoom is 1x, a drag instead
+     shifts the camera's field of view (true pan within its zoom crop). */
+  const view = { scale: 1, x: 0, y: 0 };
+  function paintView() {
+    const wrap = $("remoteWrap");
+    const maxX = (view.scale - 1) * wrap.clientWidth / 2;
+    const maxY = (view.scale - 1) * wrap.clientHeight / 2;
+    view.x = Math.min(maxX, Math.max(-maxX, view.x));
+    view.y = Math.min(maxY, Math.max(-maxY, view.y));
+    $("remoteVideo").style.transform =
+      "translate(" + view.x + "px," + view.y + "px) scale(" + view.scale + ")";
+  }
+  function setViewScale(s) {
+    view.scale = Math.min(8, Math.max(1, s));
+    if (view.scale === 1) { view.x = 0; view.y = 0; }
+    paintView();
+  }
+  $("vZoomIn").onclick = () => setViewScale(view.scale * 1.5);
+  $("vZoomOut").onclick = () => setViewScale(view.scale / 1.5);
+  $("vZoomReset").onclick = () => setViewScale(1);
+  const pointers = new Map();
+  let pinchDist = 0, lastTap = 0, panDrag = null;
+  const wrap = $("remoteWrap");
+  wrap.addEventListener("pointerdown", e => {
+    if (e.target.id === "unmuteBtn") return;
+    wrap.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+    }
+    if (pointers.size === 1) {
+      const now = Date.now();
+      if (now - lastTap < 350) setViewScale(1);
+      lastTap = now;
+      const panD = (remote.settings || []).find(d => d.key === "pan");
+      const tiltD = (remote.settings || []).find(d => d.key === "tilt");
+      panDrag = (view.scale === 1 && (panD || tiltD))
+        ? { x: e.clientX, y: e.clientY, panD, tiltD, sent: 0 } : null;
+    }
+  });
+  wrap.addEventListener("pointermove", e => {
+    if (!pointers.has(e.pointerId)) return;
+    const prev = pointers.get(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinchDist > 0) setViewScale(view.scale * d / pinchDist);
+      pinchDist = d;
+    } else if (pointers.size === 1 && view.scale > 1) {
+      view.x += e.clientX - prev.x;
+      view.y += e.clientY - prev.y;
+      paintView();
+    } else if (panDrag && Date.now() - panDrag.sent > 120) {
+      panDrag.sent = Date.now();
+      const dx = (e.clientX - panDrag.x) / wrap.clientWidth;
+      const dy = (e.clientY - panDrag.y) / wrap.clientHeight;
+      if (panDrag.panD) {
+        const d = panDrag.panD;
+        const v = Math.min(d.max, Math.max(d.min,
+          d.value - dx * (d.max - d.min)));
+        fbRemote.request("pan", v);
+        sendCmd("setting", { key: "pan", value: v });
+      }
+      if (panDrag.tiltD) {
+        const d = panDrag.tiltD;
+        const v = Math.min(d.max, Math.max(d.min,
+          d.value + dy * (d.max - d.min)));
+        fbRemote.request("tilt", v);
+        sendCmd("setting", { key: "tilt", value: v });
+      }
+    }
+  });
+  const endPointer = e => { pointers.delete(e.pointerId); panDrag = null; };
+  wrap.addEventListener("pointerup", endPointer);
+  wrap.addEventListener("pointercancel", endPointer);
+  wrap.addEventListener("wheel", e => {
+    e.preventDefault();
+    setViewScale(view.scale * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+  }, { passive: false });
   $("wEffZoom").onclick = () => {
     mine.efficientZoom = !mine.efficientZoom;
     paintMine();
