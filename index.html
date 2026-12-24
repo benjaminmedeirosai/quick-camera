@@ -265,6 +265,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script>
 "use strict";
+const APP_VERSION = "2026-12-23.2";
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 
@@ -281,6 +282,22 @@ function randomHex(n) {
   return [...crypto.getRandomValues(new Uint8Array(n))]
     .map(b => b.toString(16).padStart(2, "0")).join("");
 }
+async function logCandidatePair(pc, log) {
+  try {
+    const stats = await pc.getStats();
+    let pair = null;
+    stats.forEach(s => {
+      if (s.type === "candidate-pair" && (s.nominated || s.selected) &&
+          s.state === "succeeded") pair = s;
+    });
+    if (!pair) { log("ICE: no succeeded candidate pair"); return; }
+    const local = stats.get(pair.localCandidateId);
+    const remote = stats.get(pair.remoteCandidateId);
+    log("ICE pair: local=" + (local ? local.candidateType : "?") +
+        " remote=" + (remote ? remote.candidateType : "?"));
+  } catch (e) { /* stats unavailable */ }
+}
+
 /* ---- pairing identity ----
    Each viewer device generates an ECDSA P-256 keypair once; the private
    key stays in IndexedDB on that device (non-extractable). Pairing
@@ -397,7 +414,7 @@ function makeLogger(role, elId) {
     catch (e) { /* storage full/blocked: keep in-memory */ }
     render();
   }
-  log("page loaded (" + document.visibilityState + ")");
+  log("page loaded v" + APP_VERSION + " (" + document.visibilityState + ")");
   render();
   document.addEventListener("visibilitychange", () =>
     log("visibility -> " + document.visibilityState));
@@ -977,9 +994,12 @@ function initCamera() {
       dbg.log("answering call from " + call.peer.slice(0, 8));
       call.answer(stream);
       if (call.peerConnection)
-        call.peerConnection.oniceconnectionstatechange = () =>
-          dbg.log("ICE " + call.peer.slice(0, 8) + " -> " +
-                  call.peerConnection.iceConnectionState);
+        call.peerConnection.oniceconnectionstatechange = () => {
+          const s = call.peerConnection.iceConnectionState;
+          dbg.log("ICE " + call.peer.slice(0, 8) + " -> " + s);
+          if (s === "connected" || s === "completed" || s === "failed")
+            logCandidatePair(call.peerConnection, dbg.log);
+        };
       calls.set(call.peer, call);
       call.on("stream", remote => {
         let tile = tiles.get(call.peer);
@@ -1146,6 +1166,7 @@ function initWatch(targetId, pairToken) {
   let redialTimer = null, backoff = 2000, generation = 0, authFailed = false;
   const dbg = makeLogger("VIEW", "wLog");
   let lastPongAt = 0, pulseRtt = null, pulseStale = false, authedOk = false;
+  let stage = "idle", dialAt = 0, stageWarned = false, streamLive = false;
 
   /* Rolling capture buffer: the remote stream is re-encoded locally with
      MediaRecorder in 200ms chunks; the header chunk is pinned and the
@@ -1375,11 +1396,14 @@ function initWatch(targetId, pairToken) {
     if (!peer || peer.destroyed) return;
     teardown();
     const gen = generation;
+    stage = "data"; dialAt = Date.now(); stageWarned = false; streamLive = false;
     dbg.log("dialing camera");
     status("Connecting to camera…");
     conn = peer.connect(targetId, { reliable: true });
     conn.on("open", () => {
       if (gen !== generation) return;
+      stage = "auth";
+      dbg.log("data conn open");
       status(pairToken ? "Connected — requesting pairing…"
                        : "Connected — proving identity…");
     });
@@ -1417,7 +1441,8 @@ function initWatch(targetId, pairToken) {
           : "<b>This device isn't paired.</b> Scan the QR on the camera " +
             "phone to pair it.");
       } else if (msg.type === "state") {
-        if (!authedOk) { authedOk = true; dbg.log("authenticated by camera"); }
+        if (!authedOk) { authedOk = true; stage = "stream";
+                         dbg.log("authenticated by camera"); }
         Object.assign(remote, msg.state); paintRemote();
         setRemoteEnabled(true);
         sendMyState();
@@ -1431,6 +1456,7 @@ function initWatch(targetId, pairToken) {
     call.on("stream", stream => {
       if (gen !== generation) return;
       dbg.log("remote stream live");
+      streamLive = true; stage = "live";
       backoff = 2000;
       const v = $("remoteVideo");
       v.srcObject = stream;
@@ -1448,7 +1474,11 @@ function initWatch(targetId, pairToken) {
     if (call.peerConnection) {
       call.peerConnection.oniceconnectionstatechange = () => {
         const s = call.peerConnection.iceConnectionState;
-        if (gen === generation) dbg.log("ICE -> " + s);
+        if (gen === generation) {
+          dbg.log("ICE -> " + s);
+          if (s === "connected" || s === "completed" || s === "failed")
+            logCandidatePair(call.peerConnection, dbg.log);
+        }
         if (gen === generation && (s === "failed" || s === "disconnected"))
           setTimeout(() => {
             if (gen === generation &&
@@ -1507,6 +1537,20 @@ function initWatch(targetId, pairToken) {
                 Math.round((now - lastPongAt) / 1000) +
                 "s ago, conn still open)");
       }
+    }
+    if (started && !streamLive && dialAt && !stageWarned &&
+        now - dialAt > 20000) {
+      stageWarned = true;
+      const hint = stage === "data"
+        ? "data channel never opened — ICE/NAT failure (STUN-only) or " +
+          "camera peer not online"
+        : stage === "auth"
+        ? "data channel open but no auth response — version skew " +
+          "(reload both pages) or approval pending on camera"
+        : "authenticated but no media stream — media ICE failure";
+      dbg.log("STUCK at stage=" + stage + " for 20s+: " + hint);
+      status("<b>Stuck (" + stage + "):</b> " + hint +
+             ". See Debug log below.");
     }
     $("wPulse").textContent = authedOk
       ? "Pulse: rtt " + (pulseRtt !== null ? pulseRtt + "ms" : "…") +
